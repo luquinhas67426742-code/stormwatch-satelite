@@ -124,7 +124,7 @@ def finish(raw, pr, cpr=None):
 # ---------------------------------------------------------------- leitura GRIB2 (eccodes)
 NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prmsl": "msl",
          "tp": "tp", "prate": "prate", "mucape": "cape", "cape": "cape",
-         "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust",
+         "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust", "fg310": "gust", "10fg3": "gust", "10fg6": "gust", "fg3": "gust",
          "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm",
          "mx2t3": "tmax", "mx2t6": "tmax", "tmax": "tmax", "mn2t3": "tmin", "mn2t6": "tmin", "tmin": "tmin",
          "tcc": "tcc"}
@@ -198,7 +198,8 @@ def fetch_ranges(url, ranges):
     return bytes(blob)
 
 # ---------------------------------------------------------------- ECMWF
-EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "10fg", "fg10", "i10fg", "mx2t3", "mn2t3", "tcc"}
+GUSTS = ("10fg", "fg310", "10fg3", "10fg6", "fg10", "i10fg", "fg3")
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "mx2t3", "mn2t3", "tcc", *GUSTS}
 
 def ec_index(host, run, step):
     r = get(f"{host}/{file_path(run, step)}.index")
@@ -222,9 +223,15 @@ def ec_step(host, run, step, factor, seen):
         seen.add(1)
     parts = []
     have_cape = any(e.get("param") == "mucape" for e in idx)
+    sfc_here = {e.get("param") for e in idx if e.get("levtype") == "sfc"}
+    gust_here = [g for g in GUSTS if g in sfc_here]
+    if not gust_here and "nogust" not in seen:
+        seen.add("nogust")
+        print(f"  ECMWF hora {step}: sem rajada; parâmetros aqui:", ",".join(sorted(sfc_here)))
+    skip_gust = set(gust_here[1:])          # usa só um nome de rajada por hora
     for e in idx:
         p, lt = e.get("param"), e.get("levtype")
-        ok = (lt == "sfc" and p in EC_SFC and not (p == "cape" and have_cape)) or \
+        ok = (lt == "sfc" and p in EC_SFC and p not in skip_gust and not (p == "cape" and have_cape)) or \
              (lt == "pl" and p in ("u", "v") and str(e.get("levelist")) == "500")
         if ok:
             parts.append((e["_offset"], e["_offset"] + e["_length"] - 1))
