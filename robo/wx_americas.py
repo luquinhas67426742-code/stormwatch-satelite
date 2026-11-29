@@ -27,7 +27,7 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 2
+VERSION = 3
 NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024
@@ -46,7 +46,13 @@ ENC = {
     "pr":    {"kind": "sq", "k": 25.0},
     "lt":    {"kind": "lin", "lo": 0.0, "step": 1.0},
     "sv":    {"kind": "lin", "lo": 0.0, "step": 1.0},
+    "tmax":  {"kind": "lin", "lo": -60.0, "step": 0.5},
+    "tmin":  {"kind": "lin", "lo": -60.0, "step": 0.5},
+    "tcc":   {"kind": "lin", "lo": 0.0, "step": 1.0},
 }
+# série por ponto (Home): blocos de 20x20 pontos da grade 0,25° com todas as horas
+TILE = 20
+SERIES_VARS = ["t", "td", "tmax", "tmin", "pr", "tcc", "u", "v", "gust", "lt", "p", "cape"]
 VARS = list(ENC)
 
 def encode(name, a):
@@ -100,6 +106,9 @@ def finish(raw, pr, cpr=None):
         "cape": raw.get("cape"),
         "shear": None if any(x is None for x in (u, v, u5, v5)) else np.hypot(u5 - u, v5 - v),
         "pr": pr,
+        "tmax": None if raw.get("tmax") is None else raw["tmax"] - 273.15,
+        "tmin": None if raw.get("tmin") is None else raw["tmin"] - 273.15,
+        "tcc": None if raw.get("tcc") is None else (raw["tcc"] * 100 if np.nanmax(raw["tcc"]) <= 1.01 else raw["tcc"]),
     }
     if out["td"] is not None and out["t"] is not None:
         out["td"] = np.minimum(out["td"], out["t"])
@@ -116,7 +125,9 @@ def finish(raw, pr, cpr=None):
 NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prmsl": "msl",
          "tp": "tp", "prate": "prate", "mucape": "cape", "cape": "cape",
          "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust",
-         "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm"}
+         "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm",
+         "mx2t3": "tmax", "mx2t6": "tmax", "tmax": "tmax", "mn2t3": "tmin", "mn2t6": "tmin", "tmin": "tmin",
+         "tcc": "tcc"}
 
 def crop_grib(blob, factor=1, tag="m"):
     """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
@@ -187,7 +198,7 @@ def fetch_ranges(url, ranges):
     return bytes(blob)
 
 # ---------------------------------------------------------------- ECMWF
-EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "10fg", "fg10", "i10fg"}
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "10fg", "fg10", "i10fg", "mx2t3", "mn2t3", "tcc"}
 
 def ec_index(host, run, step):
     r = get(f"{host}/{file_path(run, step)}.index")
@@ -239,6 +250,7 @@ def ec_latest():
 GFS_WANT = {("TMP", "2 m above ground"), ("DPT", "2 m above ground"), ("UGRD", "10 m above ground"),
             ("VGRD", "10 m above ground"), ("GUST", "surface"), ("PRMSL", "mean sea level"),
             ("PRATE", "surface"), ("CPRAT", "surface"), ("LAND", "surface"), ("CAPE", "180-0 mb above ground"),
+            ("TMAX", "2 m above ground"), ("TMIN", "2 m above ground"), ("TCDC", "entire atmosphere"),
             ("UGRD", "500 mb"), ("VGRD", "500 mb")}
 
 def gfs_url(run, fh):
@@ -300,16 +312,51 @@ class Packer:
             self.chunks.append(bytes(self.cur)); self.cur = bytearray()
         return self.chunks
 
+SERIES = []   # por hora: (tier, {var: uint8 na grade daquele tier})
+
 def add_step(packer, steps, tier, hour, valid_ms, fields, shape):
-    blk = {}
+    blk, keep = {}, {}
     for name in VARS:
         a = fields.get(name)
         if a is None:
             continue
         if a.shape != shape:
             print("   ", name, "com tamanho diferente, pulei"); continue
-        blk[name] = packer.add(encode(name, a))
+        q = encode(name, a)
+        blk[name] = packer.add(q)
+        if name in SERIES_VARS:
+            keep[name] = q
     steps.append({"t": valid_ms, "tier": tier, "h": hour, "b": blk})
+    SERIES.append((tier, keep))
+
+def build_tiles(packer, tiers):
+    """Blocos de TILE x TILE pontos da grade 0,25° com TODAS as horas de cada variável da série.
+    Horas de grade mais grossa (0,5° / 1°) usam o ponto mais perto."""
+    g0 = tiers[0]
+    ny, nx = g0["ny"], g0["nx"]
+    maps = []
+    for g in tiers:
+        k = 0.25 / g["res"]
+        ri = np.minimum(g["ny"] - 1, np.round(np.arange(ny) * k).astype(int))
+        ci = np.minimum(g["nx"] - 1, np.round(np.arange(nx) * k).astype(int))
+        maps.append((ri, ci))
+    nst, nv = len(SERIES), len(SERIES_VARS)
+    tny, tnx = -(-ny // TILE), -(-nx // TILE)
+    out = []
+    for ty in range(tny):
+        r0, r1 = ty * TILE, min(ny, ty * TILE + TILE)
+        for tx in range(tnx):
+            c0, c1 = tx * TILE, min(nx, tx * TILE + TILE)
+            cube = np.full((nst, nv, TILE, TILE), 255, dtype=np.uint8)
+            for si, (tier, keep) in enumerate(SERIES):
+                ri, ci = maps[tier]
+                rr, cc = ri[r0:r1], ci[c0:c1]
+                for vi, v in enumerate(SERIES_VARS):
+                    a = keep.get(v)
+                    if a is not None:
+                        cube[si, vi, :r1 - r0, :c1 - c0] = a[np.ix_(rr, cc)]
+            out.append(packer.add(cube))
+    return {"size": TILE, "ny": tny, "nx": tnx, "vars": SERIES_VARS, "b": out}
 
 def grid_meta(res, shape, model, label):
     ny, nx = shape
@@ -375,6 +422,9 @@ def main():
             cpr = None if raw.get("cprat") is None else np.clip(raw["cprat"] * 3600, 0, None)
             add_step(packer, steps, 2, fh, valid, finish(raw, pr, cpr), shape)
             print(f"  GFS {fh:3d} h")
+    t0 = time.time()
+    tiles = build_tiles(packer, tiers)
+    print(f"  série por ponto: {tiles['ny']}x{tiles['nx']} blocos em {time.time()-t0:.0f}s")
     chunks = packer.close()
     keys = []
     for k, c in enumerate(chunks):
@@ -384,7 +434,7 @@ def main():
         print("  pacote", key, f"{len(c)/1e6:.1f} MB")
     index = {"version": VERSION, "stamp": stamp, "run": int(run.timestamp() * 1000), "made": int(time.time() * 1000),
              "gfsRun": int(grun.timestamp() * 1000) if grun else None, "keys": keys, "tiers": tiers,
-             "enc": ENC, "vars": VARS, "steps": steps,
+             "enc": ENC, "vars": VARS, "steps": steps, "tiles": tiles,
              "source": "ECMWF IFS (dados abertos, CC BY 4.0) · NOAA GFS (domínio público)"}
     kv_put("wx2-index.json", json.dumps(index, separators=(",", ":")), "application/json")
     if old and old.get("stamp") != stamp:
