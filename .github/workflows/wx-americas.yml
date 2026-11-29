@@ -1,0 +1,30 @@
+name: Mapa do tempo (Américas)
+on:
+  schedule:
+    - cron: "41 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      forcar:
+        description: "Refazer a rodada mesmo se ela já estiver salva"
+        type: boolean
+        default: false
+concurrency:
+  group: wx-americas
+  cancel-in-progress: false
+jobs:
+  processar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y libeccodes-dev
+      - run: pip install numpy requests eccodes
+      - run: python robo/wx_americas.py
+        env:
+          FORCE: ${{ inputs.forcar && '1' || '' }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}

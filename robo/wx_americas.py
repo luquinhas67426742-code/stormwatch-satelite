@@ -1,0 +1,385 @@
+"""
+Inflow · robô do mapa do tempo das Américas
+-------------------------------------------
+Monta o mapa da aba Tempo (Américas inteiras) com o modelo mais detalhado nas primeiras
+horas e modelos mais grossos mais longe:
+  * 0–144 h  · ECMWF IFS 0,25°  (de 3 em 3 h)
+  * 150–240 h · ECMWF IFS 0,5°  (de 6 em 6 h)
+  * 240–384 h · NOAA GFS 1°     (de 12 em 12 h)
+Licenças: ECMWF open data (CC BY 4.0, pode usar em site com anúncio citando o ECMWF);
+GFS é da NOAA (domínio público dos EUA).
+
+Campos de cada hora (1 byte por ponto, 255 = sem dado):
+  t (temperatura 2 m), td (ponto de orvalho 2 m), u/v (vento 10 m), gust (rajada),
+  p (pressão ao nível do mar), cape, shear (cisalhamento 10 m→500 hPa, ~0–6 km),
+  pr (chuva mm/h), lt (chance de tempestade com raios, estimada), sv (potencial de
+  tempestade severa, estimado). lt e sv são índices calculados aqui a partir de CAPE,
+  chuva e cisalhamento: não são raios medidos.
+
+Cada campo vai comprimido (zlib) e os campos são juntados em poucos pacotes grandes
+(até ~20 MB) no Cloudflare KV, para gastar poucas gravações: ~6 por rodada, 2 rodadas
+por dia. O worker do site recorta só o campo pedido.
+Variáveis (segredos do GitHub): CF_API_TOKEN, CF_ACCOUNT_ID, CF_KV_NAMESPACE
+"""
+import json, os, sys, time, zlib, datetime as dt
+import numpy as np, requests
+
+sys.path.insert(0, os.path.dirname(__file__))
+from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
+
+VERSION = 1
+NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -25.0
+TTL = 40 * 3600
+CHUNK = 20 * 1024 * 1024
+GFS_HOST = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+
+# codificação de cada campo (o site lê isto do índice): lin -> v = lo + q*step ; sq -> v = (q/k)^2
+ENC = {
+    "t":     {"kind": "lin", "lo": -60.0, "step": 0.5},
+    "td":    {"kind": "lin", "lo": -60.0, "step": 0.5},
+    "u":     {"kind": "lin", "lo": -63.5, "step": 0.5},
+    "v":     {"kind": "lin", "lo": -63.5, "step": 0.5},
+    "gust":  {"kind": "lin", "lo": 0.0, "step": 1.0},
+    "p":     {"kind": "lin", "lo": 880.0, "step": 0.75},
+    "cape":  {"kind": "sq", "k": 3.0},
+    "shear": {"kind": "lin", "lo": 0.0, "step": 0.25},
+    "pr":    {"kind": "sq", "k": 25.0},
+    "lt":    {"kind": "lin", "lo": 0.0, "step": 1.0},
+    "sv":    {"kind": "lin", "lo": 0.0, "step": 1.0},
+}
+VARS = list(ENC)
+
+def encode(name, a):
+    e = ENC[name]
+    a = np.asarray(a, dtype=np.float64)
+    if e["kind"] == "lin":
+        q = np.round((a - e["lo"]) / e["step"])
+    else:
+        q = np.round(np.sqrt(np.clip(a, 0, None)) * e["k"])
+    q = np.where(np.isfinite(q), np.clip(q, 0, 254), 255)
+    return q.astype(np.uint8)
+
+def decode_q(name, q):
+    """Igual ao que o site faz (usado nos testes)."""
+    e = ENC[name]
+    q = q.astype(np.float64)
+    v = e["lo"] + q * e["step"] if e["kind"] == "lin" else (q / e["k"]) ** 2
+    v[q == 255] = np.nan
+    return v
+
+# ---------------------------------------------------------------- índices derivados
+def storm_fields(cape, pr, shear):
+    """Chance de tempestade com raios (lt) e potencial de tempestade severa (sv), 0–100.
+    Precisa de instabilidade (CAPE) E chuva no mesmo lugar; o severo também precisa de
+    cisalhamento. É uma estimativa de modelo, não observação."""
+    c = np.nan_to_num(cape, nan=0.0)
+    p = np.nan_to_num(pr, nan=0.0)
+    s = np.nan_to_num(shear, nan=0.0)
+    lt = 100 * np.clip((c - 150) / 1350, 0, 1) ** 0.7 * np.clip(p / 1.5, 0, 1) ** 0.6
+    sv = lt * np.clip((s - 8) / 17, 0, 1) ** 0.8 * np.clip((c - 500) / 1500, 0, 1) ** 0.5
+    bad = ~np.isfinite(cape) | ~np.isfinite(pr)
+    lt[bad] = np.nan
+    sv[bad | ~np.isfinite(shear)] = np.nan
+    return lt, sv
+
+def finish(raw, pr):
+    """raw: campos já recortados nas unidades do modelo -> dicionário pronto para gravar."""
+    t2, d2 = raw.get("2t"), raw.get("2d")
+    u, v = raw.get("10u"), raw.get("10v")
+    u5, v5 = raw.get("u500"), raw.get("v500")
+    out = {
+        "t": None if t2 is None else t2 - 273.15,
+        "td": None if d2 is None else d2 - 273.15,
+        "u": u, "v": v,
+        "gust": None if raw.get("gust") is None else raw["gust"] * 3.6,
+        "p": None if raw.get("msl") is None else raw["msl"] / 100,
+        "cape": raw.get("cape"),
+        "shear": None if any(x is None for x in (u, v, u5, v5)) else np.hypot(u5 - u, v5 - v),
+        "pr": pr,
+    }
+    if out["td"] is not None and out["t"] is not None:
+        out["td"] = np.minimum(out["td"], out["t"])
+    if out["cape"] is not None and pr is not None and out["shear"] is not None:
+        out["lt"], out["sv"] = storm_fields(out["cape"], pr, out["shear"])
+    else:
+        out["lt"] = out["sv"] = None
+    return out
+
+# ---------------------------------------------------------------- leitura GRIB2 (eccodes)
+NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prmsl": "msl",
+         "tp": "tp", "prate": "prate", "mucape": "cape", "cape": "cape",
+         "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust"}
+
+def crop_grib(blob, factor=1, tag="m"):
+    """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
+    path = f"/tmp/wx-{tag}.grib2"
+    with open(path, "wb") as f:
+        f.write(blob)
+    import eccodes as ec
+    fields, shape = {}, None
+    with open(path, "rb") as f:
+        while True:
+            gid = ec.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            try:
+                short = ec.codes_get(gid, "shortName")
+                tol = ec.codes_get(gid, "typeOfLevel")
+                lev = ec.codes_get(gid, "level")
+                ni, nj = ec.codes_get(gid, "Ni"), ec.codes_get(gid, "Nj")
+                la1 = ec.codes_get(gid, "latitudeOfFirstGridPointInDegrees")
+                lo1 = ec.codes_get(gid, "longitudeOfFirstGridPointInDegrees")
+                di = ec.codes_get(gid, "iDirectionIncrementInDegrees")
+                dj = ec.codes_get(gid, "jDirectionIncrementInDegrees")
+                vals = ec.codes_get_values(gid).reshape(nj, ni)
+                miss = ec.codes_get(gid, "missingValue")
+            finally:
+                ec.codes_release(gid)
+            if tol == "isobaricInhPa":
+                if int(lev) != 500 or short not in ("u", "v"):
+                    continue
+                name = short + "500"
+            else:
+                name = NAMES.get(short)
+                if name is None:
+                    continue
+                if name == "cape" and "cape" in fields and tol == "surface":
+                    continue                      # GFS: prefere a CAPE 180-0 mb (parcela mais instável)
+            lats = la1 - dj * np.arange(nj)
+            if la1 < -80:                         # grade sul->norte
+                lats = la1 + dj * np.arange(nj)
+            lons = ((lo1 + di * np.arange(ni)) + 180) % 360 - 180
+            rows = np.where((lats >= SOUTH - 1e-6) & (lats <= NORTH + 1e-6))[0]
+            rows = rows[np.argsort(-lats[rows])]          # norte -> sul
+            cols = np.where((lons >= WEST - 1e-6) & (lons <= EAST + 1e-6))[0]
+            cols = cols[np.argsort(lons[cols])]           # oeste -> leste
+            rows, cols = rows[::factor], cols[::factor]
+            sub = vals[np.ix_(rows, cols)].astype(np.float64)
+            sub[sub == miss] = np.nan
+            fields[name] = sub
+            shape = sub.shape
+    return fields, shape
+
+def ranges_of(parts):
+    out = []
+    for a, b in sorted(parts):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+def fetch_ranges(url, ranges):
+    blob = bytearray()
+    for a, b in ranges:
+        r = get(url, headers={"Range": f"bytes={a}-{b}" if b is not None else f"bytes={a}-"})
+        if r is None:
+            return None
+        blob += r.content
+    return bytes(blob)
+
+# ---------------------------------------------------------------- ECMWF
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "mucape", "cape", "10fg", "fg10", "i10fg"}
+
+def ec_index(host, run, step):
+    r = get(f"{host}/{file_path(run, step)}.index")
+    if r is None:
+        return None
+    out = []
+    for line in r.text.splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+def ec_step(host, run, step, factor, seen):
+    idx = ec_index(host, run, step)
+    if not idx:
+        return None
+    if not seen:
+        sfc = sorted({e.get("param") for e in idx if e.get("levtype") == "sfc"})
+        print("  ECMWF parâmetros de superfície na rodada:", ",".join(sfc))
+        seen.add(1)
+    parts = []
+    have_cape = any(e.get("param") == "mucape" for e in idx)
+    for e in idx:
+        p, lt = e.get("param"), e.get("levtype")
+        ok = (lt == "sfc" and p in EC_SFC and not (p == "cape" and have_cape)) or \
+             (lt == "pl" and p in ("u", "v") and str(e.get("levelist")) == "500")
+        if ok:
+            parts.append((e["_offset"], e["_offset"] + e["_length"] - 1))
+    if not parts:
+        return None
+    blob = fetch_ranges(f"{host}/{file_path(run, step)}.grib2", ranges_of(parts))
+    if blob is None:
+        return None
+    return crop_grib(blob, factor, "ec")
+
+def ec_latest():
+    now = dt.datetime.now(dt.timezone.utc)
+    base = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 12)
+    for back in range(0, 4):
+        run = base - dt.timedelta(hours=12 * back)
+        for host in HOSTS:
+            if ec_index(host, run, 240):
+                return run, host
+        print("ECMWF", run.strftime("%Y-%m-%d %Hz"), "ainda sem a hora 240")
+    raise SystemExit("Nenhuma rodada do ECMWF completa agora.")
+
+# ---------------------------------------------------------------- GFS
+GFS_WANT = {("TMP", "2 m above ground"), ("DPT", "2 m above ground"), ("UGRD", "10 m above ground"),
+            ("VGRD", "10 m above ground"), ("GUST", "surface"), ("PRMSL", "mean sea level"),
+            ("PRATE", "surface"), ("CAPE", "180-0 mb above ground"), ("UGRD", "500 mb"), ("VGRD", "500 mb")}
+
+def gfs_url(run, fh):
+    d, h = run.strftime("%Y%m%d"), run.hour
+    return f"{GFS_HOST}/gfs.{d}/{h:02d}/atmos/gfs.t{h:02d}z.pgrb2.1p00.f{fh:03d}"
+
+def gfs_latest():
+    now = dt.datetime.now(dt.timezone.utc)
+    base = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 6)
+    for back in range(0, 6):
+        run = base - dt.timedelta(hours=6 * back)
+        r = get(gfs_url(run, 384) + ".idx")
+        if r is not None:
+            return run
+        print("GFS", run.strftime("%Y-%m-%d %Hz"), "ainda sem a hora 384")
+    return None
+
+def gfs_step(run, fh):
+    r = get(gfs_url(run, fh) + ".idx")
+    if r is None:
+        return None
+    lines = [l.split(":") for l in r.text.splitlines() if l.count(":") >= 5]
+    parts = []
+    for k, l in enumerate(lines):
+        if (l[3], l[4]) in GFS_WANT:
+            a = int(l[1])
+            b = int(lines[k + 1][1]) - 1 if k + 1 < len(lines) else None
+            parts.append((a, b))
+    if not parts:
+        return None
+    rr = [[a, b] for a, b in parts]
+    rr.sort(key=lambda x: x[0])
+    merged = []
+    for a, b in rr:
+        if merged and merged[-1][1] is not None and a <= merged[-1][1] + 1:
+            merged[-1][1] = b if b is None else max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blob = fetch_ranges(gfs_url(run, fh), merged)
+    if blob is None:
+        return None
+    return crop_grib(blob, 1, "gfs")
+
+# ---------------------------------------------------------------- pacote
+class Packer:
+    def __init__(self, stamp):
+        self.stamp, self.chunks, self.cur = stamp, [], bytearray()
+
+    def add(self, arr):
+        z = zlib.compress(np.ascontiguousarray(arr).tobytes(), 9)
+        if len(self.cur) + len(z) > CHUNK and self.cur:
+            self.chunks.append(bytes(self.cur)); self.cur = bytearray()
+        off = len(self.cur)
+        self.cur += z
+        return [len(self.chunks), off, len(z)]
+
+    def close(self):
+        if self.cur:
+            self.chunks.append(bytes(self.cur)); self.cur = bytearray()
+        return self.chunks
+
+def add_step(packer, steps, tier, hour, valid_ms, fields, shape):
+    blk = {}
+    for name in VARS:
+        a = fields.get(name)
+        if a is None:
+            continue
+        if a.shape != shape:
+            print("   ", name, "com tamanho diferente, pulei"); continue
+        blk[name] = packer.add(encode(name, a))
+    steps.append({"t": valid_ms, "tier": tier, "h": hour, "b": blk})
+
+def grid_meta(res, shape, model, label):
+    ny, nx = shape
+    return {"model": model, "label": label, "res": res, "north": NORTH, "west": WEST, "ny": ny, "nx": nx}
+
+# ---------------------------------------------------------------- principal
+def main():
+    run, host = ec_latest()
+    stamp = run.strftime("%Y%m%d%H")
+    old = kv_get_json("wx2-index.json")
+    if old and old.get("stamp") == stamp and old.get("version") == VERSION and not os.environ.get("FORCE"):
+        print("Rodada", stamp, "já está no KV. Nada a fazer."); return
+    print("ECMWF", stamp, "de", host)
+    packer, steps, tiers, seen = Packer(stamp), [], [], set()
+    plan = [(0, list(range(0, 145, 3)), 1, 0.25, "ECMWF IFS 0,25°"),
+            (1, list(range(150, 241, 6)), 2, 0.5, "ECMWF IFS 0,5°")]
+    last_valid, tp_prev, h_prev = None, None, None
+    for tier, hours, factor, res, label in plan:
+        tp_prev = None if tier == 0 else tp_prev
+        for h in hours:
+            t0 = time.time()
+            got = ec_step(host, run, h, factor, seen)
+            if got is None and host != HOSTS[-1]:
+                got = ec_step(HOSTS[-1], run, h, factor, seen)
+            if got is None:
+                print("  ECMWF hora", h, "faltou"); tp_prev = None; continue
+            raw, shape = got
+            if len(tiers) == tier:
+                tiers.append(grid_meta(res, shape, "ECMWF", label))
+            # chuva: o tp é acumulado desde o início (m); precisa da hora anterior NA MESMA grade
+            tp = raw.get("tp")
+            if tp is not None and tp_prev is not None and tp_prev.shape != tp.shape:
+                tp_prev = tp_prev[::2, ::2] if tp_prev[::2, ::2].shape == tp.shape else None
+            pr = None
+            if tp is not None and tp_prev is not None and h_prev is not None and h > h_prev:
+                pr = np.clip((tp - tp_prev) * 1000 / (h - h_prev), 0, None)
+            elif tp is not None and h == 0:
+                pr = np.zeros_like(tp)
+            tp_prev, h_prev = tp, h
+            valid = int((run + dt.timedelta(hours=h)).timestamp() * 1000)
+            add_step(packer, steps, tier, h, valid, finish(raw, pr), (tiers[tier]["ny"], tiers[tier]["nx"]))
+            last_valid = valid
+            print(f"  ECMWF {h:3d} h · {time.time()-t0:.0f}s")
+    if len([s for s in steps if s["tier"] == 0]) < 30:
+        raise SystemExit("Faltaram horas demais do ECMWF; tenta de novo depois.")
+    # GFS para depois do fim do ECMWF, só nas horas 00 e 12 UTC
+    grun = gfs_latest()
+    if grun is not None and last_valid is not None:
+        print("GFS", grun.strftime("%Y%m%d%H"))
+        for fh in range(3, 385, 3):
+            vt = grun + dt.timedelta(hours=fh)
+            valid = int(vt.timestamp() * 1000)
+            if valid <= last_valid or vt.hour % 12:
+                continue
+            got = gfs_step(grun, fh)
+            if got is None:
+                print("  GFS hora", fh, "faltou"); continue
+            raw, shape = got
+            if len(tiers) == 2:
+                tiers.append(grid_meta(1.0, shape, "GFS", "NOAA GFS 1°"))
+            pr = None if raw.get("prate") is None else np.clip(raw["prate"] * 3600, 0, None)
+            add_step(packer, steps, 2, fh, valid, finish(raw, pr), shape)
+            print(f"  GFS {fh:3d} h")
+    chunks = packer.close()
+    keys = []
+    for k, c in enumerate(chunks):
+        key = f"wx2-{stamp}-{k}.bin"
+        kv_put(key, c, "application/octet-stream", TTL)
+        keys.append(key)
+        print("  pacote", key, f"{len(c)/1e6:.1f} MB")
+    index = {"version": VERSION, "stamp": stamp, "run": int(run.timestamp() * 1000), "made": int(time.time() * 1000),
+             "gfsRun": int(grun.timestamp() * 1000) if grun else None, "keys": keys, "tiers": tiers,
+             "enc": ENC, "vars": VARS, "steps": steps,
+             "source": "ECMWF IFS (dados abertos, CC BY 4.0) · NOAA GFS (domínio público)"}
+    kv_put("wx2-index.json", json.dumps(index, separators=(",", ":")), "application/json")
+    if old and old.get("stamp") != stamp:
+        for k in old.get("keys", []):
+            kv_delete(k)
+    print("Pronto:", len(steps), "horas,", len(keys), "pacotes,", sum(map(len, chunks)) / 1e6, "MB")
+
+if __name__ == "__main__":
+    main()
