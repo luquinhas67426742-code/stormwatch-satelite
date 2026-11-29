@@ -27,8 +27,8 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 1
-NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -25.0
+VERSION = 2
+NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024
 GFS_HOST = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
@@ -68,21 +68,25 @@ def decode_q(name, q):
     return v
 
 # ---------------------------------------------------------------- índices derivados
-def storm_fields(cape, pr, shear):
+def storm_fields(cape, cpr, shear, land):
     """Chance de tempestade com raios (lt) e potencial de tempestade severa (sv), 0–100.
-    Precisa de instabilidade (CAPE) E chuva no mesmo lugar; o severo também precisa de
-    cisalhamento. É uma estimativa de modelo, não observação."""
-    c = np.nan_to_num(cape, nan=0.0)
-    p = np.nan_to_num(pr, nan=0.0)
+    Igual à ideia do raio do próprio ECMWF (Lopez 2016): raio ~ chuva CONVECTIVA x raiz(CAPE).
+    No mar dá bem menos raio que na terra. O severo também precisa de cisalhamento.
+    É uma estimativa de modelo, não observação."""
+    c = np.clip(np.nan_to_num(cape, nan=0.0), 0, None)
+    q = np.clip(np.nan_to_num(cpr, nan=0.0), 0, None)
     s = np.nan_to_num(shear, nan=0.0)
-    lt = 100 * np.clip((c - 150) / 1350, 0, 1) ** 0.7 * np.clip(p / 1.5, 0, 1) ** 0.6
-    sv = lt * np.clip((s - 8) / 17, 0, 1) ** 0.8 * np.clip((c - 500) / 1500, 0, 1) ** 0.5
-    bad = ~np.isfinite(cape) | ~np.isfinite(pr)
+    lf = 0.15 + 0.85 * np.clip(np.nan_to_num(land, nan=0.0), 0, 1)
+    idx = q * np.sqrt(c) * lf
+    lt = 100 * (1 - np.exp(-idx / 25))
+    lt[c < 100] = 0
+    sv = lt * np.clip((s - 10) / 15, 0, 1) ** 0.8 * np.clip((c - 800) / 1700, 0, 1) ** 0.6
+    bad = ~np.isfinite(cape) | ~np.isfinite(cpr)
     lt[bad] = np.nan
     sv[bad | ~np.isfinite(shear)] = np.nan
     return lt, sv
 
-def finish(raw, pr):
+def finish(raw, pr, cpr=None):
     """raw: campos já recortados nas unidades do modelo -> dicionário pronto para gravar."""
     t2, d2 = raw.get("2t"), raw.get("2d")
     u, v = raw.get("10u"), raw.get("10v")
@@ -99,8 +103,11 @@ def finish(raw, pr):
     }
     if out["td"] is not None and out["t"] is not None:
         out["td"] = np.minimum(out["td"], out["t"])
-    if out["cape"] is not None and pr is not None and out["shear"] is not None:
-        out["lt"], out["sv"] = storm_fields(out["cape"], pr, out["shear"])
+    land = raw.get("lsm")
+    if land is None:
+        land = np.ones_like(pr) if pr is not None else None
+    if out["cape"] is not None and cpr is not None and out["shear"] is not None:
+        out["lt"], out["sv"] = storm_fields(out["cape"], cpr, out["shear"], land)
     else:
         out["lt"] = out["sv"] = None
     return out
@@ -108,7 +115,8 @@ def finish(raw, pr):
 # ---------------------------------------------------------------- leitura GRIB2 (eccodes)
 NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prmsl": "msl",
          "tp": "tp", "prate": "prate", "mucape": "cape", "cape": "cape",
-         "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust"}
+         "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust",
+         "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm"}
 
 def crop_grib(blob, factor=1, tag="m"):
     """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
@@ -179,7 +187,7 @@ def fetch_ranges(url, ranges):
     return bytes(blob)
 
 # ---------------------------------------------------------------- ECMWF
-EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "mucape", "cape", "10fg", "fg10", "i10fg"}
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "10fg", "fg10", "i10fg"}
 
 def ec_index(host, run, step):
     r = get(f"{host}/{file_path(run, step)}.index")
@@ -230,7 +238,8 @@ def ec_latest():
 # ---------------------------------------------------------------- GFS
 GFS_WANT = {("TMP", "2 m above ground"), ("DPT", "2 m above ground"), ("UGRD", "10 m above ground"),
             ("VGRD", "10 m above ground"), ("GUST", "surface"), ("PRMSL", "mean sea level"),
-            ("PRATE", "surface"), ("CAPE", "180-0 mb above ground"), ("UGRD", "500 mb"), ("VGRD", "500 mb")}
+            ("PRATE", "surface"), ("CPRAT", "surface"), ("LAND", "surface"), ("CAPE", "180-0 mb above ground"),
+            ("UGRD", "500 mb"), ("VGRD", "500 mb")}
 
 def gfs_url(run, fh):
     d, h = run.strftime("%Y%m%d"), run.hour
@@ -317,31 +326,32 @@ def main():
     packer, steps, tiers, seen = Packer(stamp), [], [], set()
     plan = [(0, list(range(0, 145, 3)), 1, 0.25, "ECMWF IFS 0,25°"),
             (1, list(range(150, 241, 6)), 2, 0.5, "ECMWF IFS 0,5°")]
-    last_valid, tp_prev, h_prev = None, None, None
+    last_valid, tp_prev, cp_prev, h_prev = None, None, None, None
     for tier, hours, factor, res, label in plan:
-        tp_prev = None if tier == 0 else tp_prev
         for h in hours:
             t0 = time.time()
             got = ec_step(host, run, h, factor, seen)
             if got is None and host != HOSTS[-1]:
                 got = ec_step(HOSTS[-1], run, h, factor, seen)
             if got is None:
-                print("  ECMWF hora", h, "faltou"); tp_prev = None; continue
+                print("  ECMWF hora", h, "faltou"); tp_prev = cp_prev = None; continue
             raw, shape = got
             if len(tiers) == tier:
                 tiers.append(grid_meta(res, shape, "ECMWF", label))
             # chuva: o tp é acumulado desde o início (m); precisa da hora anterior NA MESMA grade
-            tp = raw.get("tp")
-            if tp is not None and tp_prev is not None and tp_prev.shape != tp.shape:
-                tp_prev = tp_prev[::2, ::2] if tp_prev[::2, ::2].shape == tp.shape else None
-            pr = None
-            if tp is not None and tp_prev is not None and h_prev is not None and h > h_prev:
-                pr = np.clip((tp - tp_prev) * 1000 / (h - h_prev), 0, None)
-            elif tp is not None and h == 0:
-                pr = np.zeros_like(tp)
-            tp_prev, h_prev = tp, h
+            def rate(name, prev):
+                a = raw.get(name)
+                if a is not None and prev is not None and prev.shape != a.shape:
+                    prev = prev[::2, ::2] if prev[::2, ::2].shape == a.shape else None
+                if a is not None and prev is not None and h_prev is not None and h > h_prev:
+                    return np.clip((a - prev) * 1000 / (h - h_prev), 0, None)
+                if a is not None and h == 0:
+                    return np.zeros_like(a)
+                return None
+            pr, cpr = rate("tp", tp_prev), rate("cp", cp_prev)
+            tp_prev, cp_prev, h_prev = raw.get("tp"), raw.get("cp"), h
             valid = int((run + dt.timedelta(hours=h)).timestamp() * 1000)
-            add_step(packer, steps, tier, h, valid, finish(raw, pr), (tiers[tier]["ny"], tiers[tier]["nx"]))
+            add_step(packer, steps, tier, h, valid, finish(raw, pr, cpr), (tiers[tier]["ny"], tiers[tier]["nx"]))
             last_valid = valid
             print(f"  ECMWF {h:3d} h · {time.time()-t0:.0f}s")
     if len([s for s in steps if s["tier"] == 0]) < 30:
@@ -362,7 +372,8 @@ def main():
             if len(tiers) == 2:
                 tiers.append(grid_meta(1.0, shape, "GFS", "NOAA GFS 1°"))
             pr = None if raw.get("prate") is None else np.clip(raw["prate"] * 3600, 0, None)
-            add_step(packer, steps, 2, fh, valid, finish(raw, pr), shape)
+            cpr = None if raw.get("cprat") is None else np.clip(raw["cprat"] * 3600, 0, None)
+            add_step(packer, steps, 2, fh, valid, finish(raw, pr, cpr), shape)
             print(f"  GFS {fh:3d} h")
     chunks = packer.close()
     keys = []
