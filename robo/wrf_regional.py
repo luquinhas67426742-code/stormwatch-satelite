@@ -387,6 +387,8 @@ def main():
             if name == "refc":
                 g = np.where(g < -9.5, -10.0, g)
             blk[name] = packer.add(encode(name, g)); have.add(name)
+            if fh in (12, 24) and np.isfinite(g).any():
+                print(f"      {name:5s} min {np.nanmin(g):8.1f}  p50 {np.nanpercentile(g,50):8.1f}  p99 {np.nanpercentile(g,99):8.1f}  max {np.nanmax(g):8.1f}")
         valid = int((run + dt.timedelta(hours=fh)).timestamp() * 1000)
         steps.append({"t": valid, "tier": 0, "h": fh, "b": blk})
         print(f"   {fh:3d} h · {len(blk)} campos · {time.time()-t0:.0f}s")
