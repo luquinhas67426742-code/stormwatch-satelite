@@ -44,6 +44,7 @@ AK_W, AK_E, AK_S, AK_N = -170.0, -135.0, 51.0, 72.0     # V19: Alasca, só GOES-
 # V2.14 do site: de dia NÃO mistura mais o visível (deixava as nuvens granuladas). Fica igual à noite.
 # Pra voltar a usar o visível: variável SAT_DAYVIS=1.
 DAY_VIS = os.environ.get("SAT_DAYVIS", "0") == "1"
+LOSSY_Q = 86                           # V3.10: qualidade do WebP com perda (86 = quase igual ao original, ~4-6x menor)
 VERSION = "hd17"                      # V2.39: dado bruto (o site desenha o pixel real) + base z6                      # muda quando o desenho muda (força refazer as imagens)
 
 # ---------------------------------------------------------------- utilidades de mapa
@@ -473,7 +474,7 @@ def make_pack(img, q, lossless=True, with_lite=False):
     lite = None
     if with_lite:
         li = img.resize((max(1, W // 4), max(1, H // 4)), Image.NEAREST)  # 1/4 do tamanho, cores exatas
-        lb = webp(li, q, lossless=True)
+        lb = webp(li, max(q, 88), lossless=lossless)   # V3.10: a leve tb fica com perda leve quando o pacote é com perda
         lite = [off, len(lb), li.size[0], li.size[1]]; blobs.append(lb); off += len(lb)
     for r in range(rows):
         for c in range(cols):
@@ -576,7 +577,7 @@ def process(ir_key, vis_key, stamp, when, ir18_key=None):
     for z, (w, e, s, n), irg, visg, q in ((BASE_Z, (WEST, EAST, SOUTH, NORTH), ir_base, vis_base, 84),):
         t = time.time(); box = pixel_box(z, w, e, s, n)
         im = draw(z, box, p, irg, visg, when, west if z == BASE_Z else None)
-        data = make_pack(im, q, lossless=True, with_lite=(z == BASE_Z))   # V10: sem perda = pixel exato
+        data = make_pack(im, LOSSY_Q, lossless=False, with_lite=(z == BASE_Z))   # V3.10: com perda leve (bem menor, quase igual) — antes sem perda
         if len(data) > 23e6:
             print("  pacote sem perda grande demais; usando qualidade 95 no detalhe")
             data = make_pack(im, 95, lossless=False, with_lite=(z == BASE_Z))   # V15: base das Américas pode ficar grande
@@ -593,7 +594,7 @@ def process(ir_key, vis_key, stamp, when, ir18_key=None):
         try:
             t = time.time(); box = pixel_box(BASE_Z, AK_W, AK_E, AK_S, AK_N)
             im = draw(BASE_Z, box, ak[1], ak[0], None, when, None)
-            data = make_pack(im, 84, lossless=True, with_lite=True)   # com imagem leve (zoom de longe)
+            data = make_pack(im, LOSSY_Q, lossless=False, with_lite=True)   # V3.10: com perda leve
             kv_put(f"frame-{stamp}-z{BASE_Z}-ak{VERSION}.pack", data, "application/octet-stream", TTL)
             out["ak"] = True
             print(f"  Alasca: {im.size[0]}x{im.size[1]} px, pacote {len(data)/1e6:.1f} MB, {time.time()-t:.1f}s")
