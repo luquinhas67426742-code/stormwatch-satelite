@@ -8,3 +8,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: pip install requests && python robo/medir_site.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amostra
+          path: amostra/
+          retention-days: 2
