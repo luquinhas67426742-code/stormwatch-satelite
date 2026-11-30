@@ -1,0 +1,43 @@
+name: WRF e alta resolução (grades regionais)
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      dominio:
+        description: "Só um domínio (sam, conus, ak, can) ou vazio pra todos"
+        type: string
+        default: ""
+      forcar:
+        description: "Refazer mesmo se a rodada já estiver salva"
+        type: boolean
+        default: false
+concurrency:
+  group: wrf-${{ inputs.dominio || 'todos' }}
+  cancel-in-progress: false
+jobs:
+  grade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        dom: [sam, conus, ak, can]
+    steps:
+      - uses: actions/checkout@v5
+        if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
+      - uses: actions/setup-python@v6
+        if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
+        with:
+          python-version: "3.12"
+      - if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
+        run: sudo apt-get update && sudo apt-get install -y libeccodes-dev
+      - if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
+        run: pip install numpy requests eccodes scipy h5py
+      - if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
+        run: python robo/wrf_regional.py ${{ matrix.dom }}
+        env:
+          FORCE: ${{ inputs.forcar && '1' || '' }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE: ${{ secrets.CF_KV_NAMESPACE }}
