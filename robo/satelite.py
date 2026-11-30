@@ -535,8 +535,9 @@ def is_daylight(when):
     lat, lon = np.meshgrid(np.linspace(SOUTH, NORTH, 30), np.linspace(WEST, EAST, 30))
     return bool(np.any(cos_zenith(lat, lon, when) > 0.02))
 
-def process(ir_key, vis_key, stamp, when, ir18_key=None):
-    print("Processando", stamp, "(dia)" if vis_key else "(noite)", "+ GOES-18" if ir18_key else "")
+def process(ir_key, vis_key, stamp, when, ir18_key=None, only_lq=False):
+    """only_lq: V3.11 — refaz só as imagens com perda leve (base e Alasca) de um quadro antigo; o dado bruto já está certo."""
+    print("Refazendo (com perda leve)" if only_lq else "Processando", stamp, "(dia)" if vis_key else "(noite)", "+ GOES-18" if ir18_key else "")
     west = None; ak = None
     if ir18_key:
         try:
@@ -553,10 +554,14 @@ def process(ir_key, vis_key, stamp, when, ir18_key=None):
     ir_base = Grid(fi, p, WEST, EAST, SOUTH, NORTH, smooth=0.0, fill=300.0)
     raw_data = None
     try:
+        if only_lq:
+            raise LookupError("pula")
         t = time.time(); raw_data, raw_size = make_raw(fi, p)
         print(f"  dado bruto: {raw_size[0]}x{raw_size[1]} px, pacote {len(raw_data)/1e6:.1f} MB, {time.time()-t:.1f}s")
         if len(raw_data) > 24e6:
             print("  dado bruto grande demais; fica sem"); raw_data = None
+    except LookupError:
+        raw_data = None
     except Exception as e:
         print("  dado bruto falhou:", e); raw_data = None
     ir_det = None
@@ -639,9 +644,32 @@ def main():
                 redo.add(fr["stamp"])
     if redo:
         print("Refazendo", len(redo), "quadro(s) de dia que ficaram sem o visível")
-    have = {fr["stamp"] for fr in index["frames"]} - redo
+    # V3.11: quadros antigos sem perda (pesados) são regravados por cima com perda leve, nas mesmas chaves
+    # (a versão nova substitui a velha no KV; o índice não muda, a animação não some no meio)
+    old_by_stamp = {fr["stamp"]: fr for fr in index["frames"]}
+    lq_redo = {st for st, fr in old_by_stamp.items() if not fr.get("lq") and st not in redo}
+    have = set(old_by_stamp) - redo - lq_redo
     todo = [(k, *stamp_of(k)) for k in ir_keys]
-    todo = [t for t in todo if t[1] not in have][:MAX_PER_RUN]
+    todo = [t for t in todo if t[1] not in have]
+    if lq_redo - {t[1] for t in todo}:
+        try:   # quadros de hora cheia (até 12 h atrás) estão fora da lista curta
+            for k in list_keys(IR_BAND, hours=LONG_HOURS + 2):
+                if stamp_of(k)[0] in lq_redo and all(t[1] != stamp_of(k)[0] for t in todo):
+                    todo.append((k, *stamp_of(k)))
+        except Exception as e:
+            print("Lista longa falhou:", e)
+    new_first = [t for t in todo if t[1] not in lq_redo]
+    todo = (new_first + [t for t in todo if t[1] in lq_redo])[:MAX_PER_RUN]
+    if lq_redo:
+        print(f"{len(lq_redo)} quadro(s) antigo(s) sem perda para regravar com perda leve")
+    long_lists = {}
+    def long_list(band, sat="G19"):   # lista de 14 h, só se precisar (quadros de hora cheia antigos)
+        if (band, sat) not in long_lists:
+            try:
+                long_lists[(band, sat)] = {scan_start(k): k for k in list_keys(band, hours=LONG_HOURS + 2, sat=sat)}
+            except Exception as e:
+                print("Lista longa falhou:", e); long_lists[(band, sat)] = {}
+        return long_lists[(band, sat)]
     if not todo:
         print("Todos os quadros já estão no site. Nada a fazer."); return
     g18_by_start = {}
@@ -652,15 +680,37 @@ def main():
         print("Lista do GOES-18 falhou:", e)
     print(f"Faltam {len(todo)} quadro(s); fazendo do mais novo pro mais velho.")
     frames = [fr for fr in index["frames"] if fr["stamp"] not in redo]; bounds = None; saved = False
+    lq_done = 0
     for i, (key, stamp, ms, when) in enumerate(todo):
         vis_key = vis_by_start.get(scan_start(key)[:11]) if (DAY_VIS and is_daylight(when)) else None
         try:
             st = scan_start(key)
             k18 = g18_by_start.get(st) or next((v for s_, v in g18_by_start.items() if s_[:11] == st[:11]), None)   # mesmo minuto
+            if stamp in lq_redo:
+                old = old_by_stamp[stamp]
+                if old.get("day") and not vis_key:
+                    vis_key = next((v for s_, v in long_list(VIS_BAND).items() if s_[:11] == st[:11]), None)
+                vis_key = vis_key if old.get("day") else None   # mantém o mesmo fundo (dia/noite) do quadro antigo
+                if not k18:
+                    k18 = next((v for s_, v in long_list(IR_BAND, "G18").items() if s_[:11] == st[:11]), None)
+                if old.get("day") and not vis_key:
+                    print("  sem o visível desse horário; mantém o quadro antigo")
+                    for fr in frames:
+                        if fr["stamp"] == stamp:
+                            fr["lq"] = "velho"   # não tenta de novo
+                    saved = False; bounds = bounds or {BASE_Z: index["bounds"][f"z{BASE_Z}"]}; continue
+                b2 = process(key, vis_key, stamp, when, k18, only_lq=True)
+                bounds = bounds or b2
+                for fr in frames:
+                    if fr["stamp"] == stamp:
+                        fr["lq"] = True
+                        if old.get("ak") and not b2.get("ak"):
+                            fr["ak"] = False
+                lq_done += 1; saved = False; continue
             bounds = process(key, vis_key, stamp, when, k18)
         except Exception as e:
             print("  falhou:", e); continue
-        frames.append({"stamp": stamp, "time": ms, "detail": False, "raw": bool(bounds.get("raw")), "day": bool(vis_key), "pack": True, "ak": bool(bounds.get("ak")), "long": keeper(stamp)})
+        frames.append({"stamp": stamp, "time": ms, "detail": False, "raw": bool(bounds.get("raw")), "day": bool(vis_key), "pack": True, "ak": bool(bounds.get("ak")), "long": keeper(stamp), "lq": True})
         saved = False
         if i % 3 == 2:   # salva o progresso de vez em quando (cada gravação conta no limite do KV)
             frames = save_index(frames, bounds); saved = True
