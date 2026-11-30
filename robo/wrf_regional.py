@@ -23,7 +23,6 @@ from wx_americas import ENC as ENC_WX, Packer, ranges_of  # noqa: E402
 VERSION = 1
 TTL = 30 * 3600
 ENC = {k: ENC_WX[k] for k in ("t", "td", "u", "v", "gust", "p", "cape", "pr")}
-ENC["refc"] = {"kind": "lin", "lo": -10.0, "step": 0.5}
 VARS = list(ENC)
 
 S = requests.Session()
@@ -147,7 +146,7 @@ def earth_wind(u, v, lons, rot):
 
 # ---------------------------------------------------------------- HRRR (EUA e Alasca)
 HRRR = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
-HRRR_FIELDS = {("REFC", "entire atmosphere"): "refc", ("GUST", "surface"): "gust", ("MSLMA", "mean sea level"): "p",
+HRRR_FIELDS = {("GUST", "surface"): "gust", ("MSLMA", "mean sea level"): "p",
                ("TMP", "2 m above ground"): "t", ("DPT", "2 m above ground"): "td",
                ("UGRD", "10 m above ground"): "u", ("VGRD", "10 m above ground"): "v",
                ("CAPE", "surface"): "cape", ("APCP", "surface"): "pr"}
@@ -196,7 +195,7 @@ def hrrr_step(sub, run, fh):
     u, v = earth_wind(f.get("u"), f.get("v"), lons, rot)
     out = {"t": f.get("t", np.nan) - 273.15 if "t" in f else None, "td": f["td"] - 273.15 if "td" in f else None,
            "u": u, "v": v, "gust": f["gust"] * 3.6 if "gust" in f else None, "p": f["p"] / 100 if "p" in f else None,
-           "cape": f.get("cape"), "refc": f.get("refc"), "pr": f.get("pr")}
+           "cape": f.get("cape"), "pr": f.get("pr")}
     if out["pr"] is None and fh == 0:
         out["pr"] = np.zeros_like(lats)
     return out, lats, lons
@@ -384,8 +383,6 @@ def main():
                 g = grid(a)
             except ValueError:
                 print("   ", name, "tamanho diferente, pulei"); continue
-            if name == "refc":
-                g = np.where(g < -9.5, -10.0, g)
             blk[name] = packer.add(encode(name, g)); have.add(name)
             if fh in (12, 24) and np.isfinite(g).any():
                 print(f"      {name:5s} min {np.nanmin(g):8.1f}  p50 {np.nanpercentile(g,50):8.1f}  p99 {np.nanpercentile(g,99):8.1f}  max {np.nanmax(g):8.1f}")
