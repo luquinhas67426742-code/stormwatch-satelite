@@ -49,10 +49,12 @@ ENC = {
     "tmax":  {"kind": "lin", "lo": -60.0, "step": 0.5},
     "tmin":  {"kind": "lin", "lo": -60.0, "step": 0.5},
     "tcc":   {"kind": "lin", "lo": 0.0, "step": 1.0},
+    "cl":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens baixas (%)
+    "cv":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens "de verdade" (%): cirrus fino pesa pouco
 }
 # série por ponto (Home): blocos de 20x20 pontos da grade 0,25° com todas as horas
 TILE = 20
-SERIES_VARS = ["t", "td", "tmax", "tmin", "pr", "tcc", "u", "v", "gust", "lt", "p", "cape"]
+SERIES_VARS = ["t", "td", "tmax", "tmin", "pr", "tcc", "cv", "u", "v", "gust", "lt", "p", "cape"]
 VARS = list(ENC)
 
 def encode(name, a):
@@ -72,6 +74,37 @@ def decode_q(name, q):
     v = e["lo"] + q * e["step"] if e["kind"] == "lin" else (q / e["k"]) ** 2
     v[q == 255] = np.nan
     return v
+
+# ---------------------------------------------------------------- nuvens
+def _pct(a):
+    if a is None:
+        return None
+    a = np.asarray(a, dtype=np.float64)
+    return a * 100 if np.nanmax(np.where(np.isfinite(a), a, 0)) <= 1.01 else a
+
+def cloud_fields(raw):
+    """Nuvens baixas (cl) e nuvens "de verdade" (cv), 0-100 %.
+    A cobertura total (tcc) conta um cirrus bem fininho lá em cima como 100 % nublado, e aí a
+    previsão diz "nublado" com sol aparecendo. Aqui as nuvens baixas e médias contam inteiras e as
+    altas contam pela espessura: com a água congelada da coluna (tciw, ECMWF) dá pra estimar a
+    espessura óptica do cirrus (tau ~ 3*IWP/(2*rho_gelo*r_ef), r_ef ~30 um -> tau ~ 55*IWP em kg/m2).
+    Sem tciw (GFS, HRRR) as altas contam 60 %. As camadas se juntam com sobreposição aleatória e o
+    resultado nunca passa da cobertura total do próprio modelo."""
+    low, mid, high, tot = (_pct(raw.get(k)) for k in ("lcc", "mcc", "hcc", "tcc"))
+    if low is None or mid is None or high is None:
+        return low, None
+    low, mid, high = (np.clip(x, 0, 100) for x in (low, mid, high))
+    ice = raw.get("tciw")
+    if ice is not None:
+        iwp = np.clip(np.nan_to_num(ice, nan=0.0), 0, None) / np.maximum(high / 100, 0.2)
+        opac = 1 - np.exp(-55.0 * iwp)
+    else:
+        opac = 0.6
+    cv = 100 * (1 - (1 - low / 100) * (1 - mid / 100) * (1 - high * opac / 100))
+    if tot is not None:
+        cv = np.where(np.isfinite(tot), np.minimum(cv, np.clip(tot, 0, 100)), cv)
+    cv[~(np.isfinite(low) & np.isfinite(mid) & np.isfinite(high))] = np.nan
+    return low, cv
 
 # ---------------------------------------------------------------- índices derivados
 def storm_fields(cape, cpr, shear, land):
@@ -112,6 +145,7 @@ def finish(raw, pr, cpr=None):
     }
     if out["td"] is not None and out["t"] is not None:
         out["td"] = np.minimum(out["td"], out["t"])
+    out["cl"], out["cv"] = cloud_fields(raw)
     land = raw.get("lsm")
     if land is None:
         land = np.ones_like(pr) if pr is not None else None
@@ -127,7 +161,7 @@ NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prms
          "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust", "fg310": "gust", "10fg3": "gust", "10fg6": "gust", "fg3": "gust",
          "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm",
          "mx2t3": "tmax", "mx2t6": "tmax", "tmax": "tmax", "mn2t3": "tmin", "mn2t6": "tmin", "tmin": "tmin",
-         "tcc": "tcc"}
+         "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw"}
 
 def crop_grib(blob, factor=1, tag="m"):
     """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
@@ -199,7 +233,7 @@ def fetch_ranges(url, ranges):
 
 # ---------------------------------------------------------------- ECMWF
 GUSTS = ("10fg", "fg310", "10fg3", "10fg6", "fg10", "i10fg", "fg3")
-EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "mx2t3", "mn2t3", "tcc", *GUSTS}
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "mx2t3", "mn2t3", "tcc", "lcc", "mcc", "hcc", "tciw", *GUSTS}
 
 def ec_index(host, run, step):
     r = get(f"{host}/{file_path(run, step)}.index")
@@ -258,6 +292,7 @@ GFS_WANT = {("TMP", "2 m above ground"), ("DPT", "2 m above ground"), ("UGRD", "
             ("VGRD", "10 m above ground"), ("GUST", "surface"), ("PRMSL", "mean sea level"),
             ("PRATE", "surface"), ("CPRAT", "surface"), ("LAND", "surface"), ("CAPE", "180-0 mb above ground"),
             ("TMAX", "2 m above ground"), ("TMIN", "2 m above ground"), ("TCDC", "entire atmosphere"),
+            ("LCDC", "low cloud layer"), ("MCDC", "middle cloud layer"), ("HCDC", "high cloud layer"),
             ("UGRD", "500 mb"), ("VGRD", "500 mb")}
 
 def gfs_url(run, fh):

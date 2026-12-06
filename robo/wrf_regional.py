@@ -18,11 +18,11 @@ import numpy as np, requests
 
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete  # noqa: E402
-from wx_americas import ENC as ENC_WX, Packer, ranges_of  # noqa: E402
+from wx_americas import ENC as ENC_WX, Packer, ranges_of, cloud_fields  # noqa: E402
 
 VERSION = 1
 TTL = 30 * 3600
-ENC = {k: ENC_WX[k] for k in ("t", "td", "u", "v", "gust", "p", "cape", "pr")}
+ENC = {k: ENC_WX[k] for k in ("t", "td", "u", "v", "gust", "p", "cape", "pr", "tcc", "cl", "cv")}
 VARS = list(ENC)
 
 S = requests.Session()
@@ -149,7 +149,9 @@ HRRR = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com"
 HRRR_FIELDS = {("GUST", "surface"): "gust", ("MSLMA", "mean sea level"): "p",
                ("TMP", "2 m above ground"): "t", ("DPT", "2 m above ground"): "td",
                ("UGRD", "10 m above ground"): "u", ("VGRD", "10 m above ground"): "v",
-               ("CAPE", "surface"): "cape", ("APCP", "surface"): "pr"}
+               ("CAPE", "surface"): "cape", ("APCP", "surface"): "pr",
+               ("LCDC", "low cloud layer"): "lcc", ("MCDC", "middle cloud layer"): "mcc",
+               ("HCDC", "high cloud layer"): "hcc", ("TCDC", "entire atmosphere"): "tcc"}
 
 def hrrr_url(sub, run, fh):
     suf = ".ak" if sub == "alaska" else ""
@@ -196,6 +198,8 @@ def hrrr_step(sub, run, fh):
     out = {"t": f.get("t", np.nan) - 273.15 if "t" in f else None, "td": f["td"] - 273.15 if "td" in f else None,
            "u": u, "v": v, "gust": f["gust"] * 3.6 if "gust" in f else None, "p": f["p"] / 100 if "p" in f else None,
            "cape": f.get("cape"), "pr": f.get("pr")}
+    out["cl"], out["cv"] = cloud_fields(f)
+    out["tcc"] = f.get("tcc")
     if out["pr"] is None and fh == 0:
         out["pr"] = np.zeros_like(lats)
     return out, lats, lons
