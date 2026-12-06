@@ -1,13 +1,12 @@
 name: App Android (APK)
 on:
   workflow_dispatch: {}
+permissions:
+  contents: write
 jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: android-app
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v4
@@ -18,7 +17,12 @@ jobs:
         with:
           gradle-version: "8.7"
       - run: gradle :app:assembleRelease --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: inflow-apk
-          path: android-app/app/build/outputs/apk/release/*.apk
+        working-directory: android-app
+      - name: Guarda o APK (sem assinatura) num ramo separado
+        run: |
+          mkdir -p /tmp/out && cp android-app/app/build/outputs/apk/release/*.apk /tmp/out/inflow-unsigned.apk
+          git config user.name "stormwatch-robo"; git config user.email "robo@users.noreply.github.com"
+          git checkout --orphan apk-build
+          git rm -rfq . && cp /tmp/out/inflow-unsigned.apk .
+          git add inflow-unsigned.apk && git commit -qm "APK sem assinatura"
+          git push -f origin apk-build
