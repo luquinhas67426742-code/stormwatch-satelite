@@ -27,7 +27,7 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 3
+VERSION = 4
 NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024

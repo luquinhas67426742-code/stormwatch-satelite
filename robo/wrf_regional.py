@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete  # noqa: E402
 from wx_americas import ENC as ENC_WX, Packer, ranges_of, cloud_fields  # noqa: E402
 
-VERSION = 1
+VERSION = 2
 TTL = 30 * 3600
 ENC = {k: ENC_WX[k] for k in ("t", "td", "u", "v", "gust", "p", "cape", "pr", "tcc", "cl", "cv")}
 VARS = list(ENC)
