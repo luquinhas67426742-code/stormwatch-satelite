@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y libeccodes-dev
-      - run: pip install numpy requests eccodes xarray zarr gcsfs
+      - run: pip install numpy requests eccodes
       - run: python robo/wx_americas.py
         env:
           FORCE: ${{ inputs.forcar && '1' || '' }}
