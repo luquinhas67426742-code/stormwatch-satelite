@@ -27,7 +27,7 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 5
+VERSION = 6
 NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024
@@ -52,6 +52,7 @@ ENC = {
     "tcc":   {"kind": "lin", "lo": 0.0, "step": 1.0},
     "cl":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens baixas (%)
     "cv":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens "de verdade" (%): cirrus fino pesa pouco
+    "ta":    {"kind": "lin", "lo": -25.0, "step": 0.2}, # anomalia da temperatura (°C) contra o normal 1990-2019
 }
 # série por ponto (Home): blocos de 20x20 pontos da grade 0,25° com todas as horas
 TILE = 20
@@ -75,6 +76,73 @@ def decode_q(name, q):
     v = e["lo"] + q * e["step"] if e["kind"] == "lin" else (q / e["k"]) ** 2
     v[q == 255] = np.nan
     return v
+
+# ---------------------------------------------------------------- anomalia de temperatura
+# Normal: climatologia do ERA5 1990-2019 do WeatherBench 2 (Google), 0,25°, por dia do ano e de 6 em 6 h,
+# já suavizada. Fica num bucket público (sem conta). Mesma grade do ECMWF 0,25°.
+CLIM_URL = "gs://weatherbench2/datasets/era5-hourly-climatology/1990-2019_6h_1440x721.zarr"
+_CLIM = {"da": None, "failed": False, "cache": {}}
+
+def _clim_open():
+    if _CLIM["da"] is not None or _CLIM["failed"]:
+        return _CLIM["da"]
+    try:
+        import xarray as xr
+        ds = xr.open_zarr(CLIM_URL, storage_options={"token": "anon"}, consolidated=True)
+        da = ds["2m_temperature"]
+        lat, lon = da["latitude"].values, da["longitude"].values
+        lon180 = ((lon + 180) % 360) - 180
+        rows = np.where((lat >= SOUTH - 1e-6) & (lat <= NORTH + 1e-6))[0]
+        rows = rows[np.argsort(-lat[rows])]                 # norte -> sul
+        cols = np.where((lon180 >= WEST - 1e-6) & (lon180 <= EAST + 1e-6))[0]
+        cols = cols[np.argsort(lon180[cols])]               # oeste -> leste
+        _CLIM.update(da=da, rows=rows, cols=cols)
+        print("Normal ERA5 aberto:", dict(da.sizes), "blocos", da.encoding.get("chunks"))
+    except Exception as e:                                   # sem a normal, só não sai a anomalia
+        _CLIM["failed"] = True
+        print("Normal ERA5 indisponível:", repr(e)[:200])
+    return _CLIM["da"]
+
+def _clim_slot(doy, hour):
+    k = (doy, hour)
+    if k not in _CLIM["cache"]:
+        da = _CLIM["da"]
+        a = da.sel(dayofyear=doy, hour=hour).transpose("latitude", "longitude").values
+        _CLIM["cache"][k] = (a[np.ix_(_CLIM["rows"], _CLIM["cols"])] - 273.15).astype(np.float32)
+        if len(_CLIM["cache"]) > 400:
+            _CLIM["cache"].pop(next(iter(_CLIM["cache"])))
+    return _CLIM["cache"][k]
+
+def clim_temp(valid, shape):
+    """Temperatura normal (°C) naquela data e hora, na grade pedida (0,25°, 0,5° ou 1°). Entre as horas de 6 em 6 h, interpola."""
+    if _clim_open() is None:
+        return None
+    try:
+        t = valid.astimezone(dt.timezone.utc)
+        h0 = (t.hour // 6) * 6
+        f = (t.hour - h0 + t.minute / 60) / 6
+        doy = min(366, t.timetuple().tm_yday)
+        a = _clim_slot(doy, h0)
+        if f > 0:
+            t1 = t + dt.timedelta(hours=6 - (t.hour - h0))
+            b = _clim_slot(min(366, t1.timetuple().tm_yday), (h0 + 6) % 24)
+            a = a * (1 - f) + b * f
+        k = max(1, round((a.shape[1] - 1) / max(1, shape[1] - 1)))
+        a = a[::k, ::k]
+        if a.shape != shape:
+            return None
+        return a
+    except Exception as e:
+        print("   normal falhou:", repr(e)[:160])
+        return None
+
+def add_anomaly(fields, valid_ms, shape):
+    if fields.get("t") is None:
+        return fields
+    c = clim_temp(dt.datetime.fromtimestamp(valid_ms / 1000, dt.timezone.utc), shape)
+    if c is not None:
+        fields["ta"] = fields["t"] - c
+    return fields
 
 # ---------------------------------------------------------------- nuvens
 def _pct(a):
@@ -490,7 +558,8 @@ def main():
             pr, cpr = rate("tp", tp_prev), rate("cp", cp_prev)
             tp_prev, cp_prev, h_prev = raw.get("tp"), raw.get("cp"), h
             valid = int((run + dt.timedelta(hours=h)).timestamp() * 1000)
-            add_step(packer, steps, tier, h, valid, finish(raw, pr, cpr), (tiers[tier]["ny"], tiers[tier]["nx"]))
+            shp = (tiers[tier]["ny"], tiers[tier]["nx"])
+            add_step(packer, steps, tier, h, valid, add_anomaly(finish(raw, pr, cpr), valid, shp), shp)
             last_valid = valid
             print(f"  ECMWF {h:3d} h · {time.time()-t0:.0f}s")
     if len([s for s in steps if s["tier"] == 0]) < 30:
@@ -512,7 +581,7 @@ def main():
                 tiers.append(grid_meta(1.0, shape, "GFS", "NOAA GFS 1°"))
             pr = None if raw.get("prate") is None else np.clip(raw["prate"] * 3600, 0, None)
             cpr = None if raw.get("cprat") is None else np.clip(raw["cprat"] * 3600, 0, None)
-            add_step(packer, steps, 2, fh, valid, finish(raw, pr, cpr), shape)
+            add_step(packer, steps, 2, fh, valid, add_anomaly(finish(raw, pr, cpr), valid, shape), shape)
             last_valid = max(last_valid, valid)
             print(f"  GFS {fh:3d} h")
     # GEFS (média dos 31 membros) depois do GFS, de 6 em 6 h, até 35 dias. É só tendência.
@@ -533,7 +602,7 @@ def main():
             if len(tiers) < 4:
                 print("  GEFS sem a grade do GFS antes; pulei"); break
             pr = None if raw.get("tp") is None else np.clip(raw["tp"] / 6, 0, None)
-            add_step(packer, steps, 3, fh, valid, finish(raw, pr), shape)
+            add_step(packer, steps, 3, fh, valid, add_anomaly(finish(raw, pr), valid, shape), shape)
         print("  GEFS até", (erun + dt.timedelta(hours=840)).strftime("%d/%m"), "·", sum(1 for s in steps if s["tier"] == 3), "horas")
     t0 = time.time()
     tiles = build_tiles(packer, tiers)
