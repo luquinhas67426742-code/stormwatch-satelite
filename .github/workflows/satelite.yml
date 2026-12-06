@@ -22,7 +22,8 @@ jobs:
       - run: pip install -r robo/requirements.txt
       - run: python robo/satelite.py
         env:
-          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '52' || '0' }}
+          LOOP_MINUTES: "52"
+          SAT_T2: "1"
           PYTHONUNBUFFERED: "1"
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

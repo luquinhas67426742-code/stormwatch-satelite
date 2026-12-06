@@ -729,13 +729,13 @@ def main():
 T2_ON = os.environ.get("SAT_T2", "0") == "1"
 T2_VER = "t2a"
 T2_ZMIN, T2_ZMAX = 2, 6
-T2_Q = int(os.environ.get("SAT_T2_Q", "88"))
+T2_Q = int(os.environ.get("SAT_T2_Q", "86"))
 T2_HOURS = 24
 T2_TTL = (T2_HOURS + 2) * 3600
 T2_MAX_FRAMES = T2_HOURS * 6 + 1
-RAW_TTL = 2 * 3600                       # o dado bruto (vista 3D) só dos quadros mais novos
+RAW_TTL = 50 * 60                       # o dado bruto (vista 3D) só dos quadros mais novos
 T2_MOS_W, T2_MOS_H = 8192, 12288         # mosaico z6 alinhado aos quadradinhos z2 (0..1 x 0..2): cobre -180..0 / 85..-85
-T2_Z6_SOUTH_OF = float(os.environ.get("SAT_T2_Z6_N", "90"))   # z6 só ao sul dessa latitude (economia de espaço)
+T2_Z6_SOUTH_OF = float(os.environ.get("SAT_T2_Z6_N", "50"))   # z6 só ao sul dessa latitude (economia de espaço)
 DECODE_K = np.where(np.arange(256) == 0, np.nan, raw_decode_k(np.arange(256))).astype(np.float32)
 
 def temp_k(z, box, p, ir, west=None):
@@ -870,7 +870,7 @@ def save_index_t2(frames):
             if fr.get("raw") and fr["time"] < rlim:
                 fr["raw"] = False
     index = {"updated": int(time.time() * 1000), "band": "C13", "ver": VERSION, "satellite": "GOES-19",
-             "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS},
+             "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS, "fmt": T2_FMT},
              "raw": {"enc": 1, "cut": RAW_W, "bounds": [SOUTH, RAW_W, NORTH, EAST]},
              "frames": frames}
     kv_put("index.json", json.dumps(index, separators=(",", ":")), "application/json")
@@ -909,7 +909,8 @@ def main_t2():
     have = {fr["stamp"] for fr in frames}
     todo = [(k, *stamp_of(k)) for k in ir_keys if stamp_of(k)[0] not in have]
     if not todo:
-        print("Todos os quadros já estão no site. Nada a fazer."); return
+        print("Todos os quadros já estão no site. Nada a fazer."); return 0
+    full = len(todo) > MAX_PER_RUN
     todo = todo[:MAX_PER_RUN]   # do mais novo pro mais velho
     g18_by_start = {}
     try:
@@ -934,6 +935,7 @@ def main_t2():
     if dirty:
         frames = save_index_t2(frames)
     print("Pronto:", len(frames), "quadros no site")
+    return MAX_PER_RUN if full else 1
 
 
 # ---------------------------------------------------------------- RAIOS (GLM do GOES-19)
@@ -1028,15 +1030,16 @@ def loop(minutes):
     if os.environ.get("GLM", "1") != "0":
         glm_thread(fim - 30)   # V11: raios rodam junto, numa linha separada
     while True:
+        more = 0
         try:
-            main_t2() if T2_ON else main()
+            more = (main_t2() if T2_ON else main()) or 0
         except SystemExit as e:
             print(e)
         except Exception as e:
             print("Rodada falhou:", e)
-        if _t.time() + 120 > fim:
+        if _t.time() + (30 if more >= MAX_PER_RUN else 120) > fim:
             break
-        _t.sleep(120)
+        _t.sleep(5 if more >= MAX_PER_RUN else 120)   # V3.25: enchendo as 24 h, emenda direto
 
 if __name__ == "__main__":
     mins = float(os.environ.get("LOOP_MINUTES", "0") or 0)
