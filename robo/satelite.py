@@ -721,6 +721,215 @@ def main():
     print("Pronto:", len(frames), "quadros no site (", frames[0]["stamp"], "→", frames[-1]["stamp"], ")")
 
 
+# ---------------------------------------------------------------- V3.25: SATÉLITE "T2" (pirâmide de quadradinhos)
+# Cada quadro vira UM pacote com quadradinhos de 256 px (z2 até z6) com o CÓDIGO da temperatura
+# (1 byte por pixel, o mesmo do dado bruto). O site pinta com a paleta (cores sempre certas em qualquer
+# zoom) e, quando aproxima mais que z6, aumenta o pixel sem borrar (pixel grande de verdade).
+# Fica 24 h de quadros de 10 em 10 min. Só baixa os quadradinhos que aparecem na tela.
+T2_ON = os.environ.get("SAT_T2", "0") == "1"
+T2_VER = "t2a"
+T2_ZMIN, T2_ZMAX = 2, 6
+T2_Q = int(os.environ.get("SAT_T2_Q", "88"))
+T2_HOURS = 24
+T2_TTL = (T2_HOURS + 2) * 3600
+T2_MAX_FRAMES = T2_HOURS * 6 + 1
+RAW_TTL = 2 * 3600                       # o dado bruto (vista 3D) só dos quadros mais novos
+T2_MOS_W, T2_MOS_H = 8192, 12288         # mosaico z6 alinhado aos quadradinhos z2 (0..1 x 0..2): cobre -180..0 / 85..-85
+T2_Z6_SOUTH_OF = float(os.environ.get("SAT_T2_Z6_N", "90"))   # z6 só ao sul dessa latitude (economia de espaço)
+DECODE_K = np.where(np.arange(256) == 0, np.nan, raw_decode_k(np.arange(256))).astype(np.float32)
+
+def temp_k(z, box, p, ir, west=None):
+    """Temperatura (K) Web Mercator do retângulo box no zoom z; NaN = sem dado. Igual ao draw()."""
+    x0, y0, x1, y1 = box
+    W, Hh = x1 - x0, y1 - y0; N = 256 * 2 ** z
+    out = np.full((Hh, W), np.nan, np.float32)
+    lon = (np.arange(x0, x1) + 0.5) / N * 360 - 180
+    for r0 in range(0, Hh, 512):
+        rows = np.arange(y0 + r0, min(y1, y0 + r0 + 512)) + 0.5
+        lat = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * rows / N))))
+        LON, LAT = np.meshgrid(lon, lat)
+        gx, gy = geos_xy(LAT, LON, p)
+        tc = ir.sample(gx, gy)
+        if west is not None and LON.min() < WEST_CUT + BLEND:
+            g18, p18 = west
+            hx, hy = geos_xy(LAT, LON, p18)
+            t18 = g18.sample(hx, hy)
+            w18 = smoothstep((WEST_CUT + BLEND - LON) / (2 * BLEND))
+            f18, f19 = np.isfinite(t18), np.isfinite(tc)
+            tc = np.where(f18 & f19, w18 * t18 + (1 - w18) * tc, np.where(f18, t18, tc))
+        out[r0:r0 + len(rows)] = tc
+    return out
+
+def t2_down(codes):
+    """Zoom de baixo: média das temperaturas de 2x2 pixels (ignora os sem dado)."""
+    k = DECODE_K[codes]
+    h, w = k.shape
+    k = k.reshape(h // 2, 2, w // 2, 2)
+    ok = np.isfinite(k)
+    s = np.where(ok, k, 0).sum(axis=(1, 3)); n = ok.sum(axis=(1, 3))
+    m = np.where(n > 0, s / np.maximum(n, 1), np.nan)
+    return raw_encode(m)
+
+def t2_tile_bytes(a):
+    b = io.BytesIO(); Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4); return b.getvalue()
+
+def make_t2(p, ir_base, west, ak):
+    """Pacote T2: [SWT2][tamanho do cabeçalho][cabeçalho JSON {"t":{"z/x/y":[início,tamanho]}}][quadradinhos WebP]."""
+    t = time.time()
+    mos = np.zeros((T2_MOS_H, T2_MOS_W), np.uint8)
+    def put(box, k):
+        x0, y0, x1, y1 = box
+        q = raw_encode(k)
+        sub = mos[y0:y1, x0:x1]
+        np.copyto(sub, q, where=(sub == 0) & (q > 0))
+    put(pixel_box(T2_ZMAX, WEST, EAST, SOUTH, NORTH), temp_k(T2_ZMAX, pixel_box(T2_ZMAX, WEST, EAST, SOUTH, NORTH), p, ir_base, west))
+    if ak is not None:
+        try:
+            box = pixel_box(T2_ZMAX, AK_W, AK_E, AK_S, AK_N)
+            put(box, temp_k(T2_ZMAX, box, ak[1], ak[0], None))
+        except Exception as e:
+            print("  Alasca (t2) falhou:", e)
+    t_draw = time.time() - t
+    tiles, blobs, off, cur = {}, [], 0, mos
+    y_cut = None
+    if T2_Z6_SOUTH_OF < 89:
+        N = 256 * 2 ** T2_ZMAX
+        y_cut = int((1 - merc_y(T2_Z6_SOUTH_OF) / math.pi) / 2 * N) // 256
+    sizes = {}
+    for z in range(T2_ZMAX, T2_ZMIN - 1, -1):
+        if z < T2_ZMAX:
+            cur = t2_down(cur)
+        H, W = cur.shape
+        for ty in range(H // 256):
+            if z == T2_ZMAX and y_cut is not None and ty < y_cut:
+                continue
+            for tx in range(W // 256):
+                a = cur[ty * 256:(ty + 1) * 256, tx * 256:(tx + 1) * 256]
+                if not a.any():
+                    continue
+                b = t2_tile_bytes(a)
+                tiles[f"{z}/{tx}/{ty}"] = [off, len(b)]; blobs.append(b); off += len(b)
+                sizes[z] = sizes.get(z, 0) + len(b)
+    head = json.dumps({"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "t": tiles}, separators=(",", ":")).encode()
+    data = b"SWT2" + len(head).to_bytes(4, "little") + head + b"".join(blobs)
+    print(f"  T2: {len(tiles)} quadradinhos, {len(data)/1e6:.2f} MB (" + ", ".join(f"z{z} {s/1e6:.2f}" for z, s in sorted(sizes.items())) +
+          f"), desenho {t_draw:.1f}s, total {time.time()-t:.1f}s")
+    return data
+
+def t2_lut_b64():
+    import base64
+    return base64.b64encode(raw_lut()).decode()
+
+def process_t2(ir_key, stamp, when, ir18_key=None, with_raw=False, dry=False):
+    print("Processando", stamp, "+ GOES-18" if ir18_key else "", "+ bruto" if with_raw else "")
+    west = None; ak = None
+    if ir18_key:
+        try:
+            f18 = open_remote(ir18_key, "/tmp/c13_18.nc"); p18 = proj_params(f18)
+            west = (Grid(f18, p18, WEST, WEST_CUT + BLEND + 2, SOUTH, NORTH, smooth=0.0, fill=300.0), p18)
+            try:
+                ak = (Grid(f18, p18, AK_W, AK_E + 1, AK_S, AK_N, smooth=0.0, fill=300.0), p18)
+            except Exception as e:
+                print("  Alasca falhou:", e)
+            f18.close(); os.remove("/tmp/c13_18.nc")
+        except Exception as e:
+            print("  GOES-18 falhou, usando só o GOES-19:", e); west = None
+    fi = open_remote(ir_key, "/tmp/c13.nc"); p = proj_params(fi)
+    ir_base = Grid(fi, p, WEST, EAST, SOUTH, NORTH, smooth=0.0, fill=300.0)
+    out = {"t2": True}
+    if with_raw:
+        try:
+            t = time.time(); raw_data, raw_size = make_raw(fi, p)
+            print(f"  dado bruto: {raw_size[0]}x{raw_size[1]} px, {len(raw_data)/1e6:.1f} MB, {time.time()-t:.1f}s")
+            if len(raw_data) < 24e6 and not dry:
+                kv_put(f"frame-{stamp}-z9-raw{VERSION}.pack", raw_data, "application/octet-stream", RAW_TTL)
+                out["raw"] = True
+        except Exception as e:
+            print("  dado bruto falhou:", e)
+    fi.close()
+    data = make_t2(p, ir_base, west, ak)
+    if len(data) > 24.5e6:
+        raise RuntimeError("Pacote T2 grande demais para o KV.")
+    if not dry:
+        kv_put(f"t2-{stamp}-{T2_VER}.pack", data, "application/octet-stream", T2_TTL)
+    return out, data
+
+def save_index_t2(frames):
+    frames = sorted({fr["stamp"]: fr for fr in frames}.values(), key=lambda fr: fr["time"])
+    if frames:
+        lim = frames[-1]["time"] - T2_HOURS * 3600 * 1000 - 60000
+        frames = [fr for fr in frames if fr["time"] >= lim]
+        rlim = frames[-1]["time"] - (RAW_TTL - 600) * 1000
+        for fr in frames:
+            if fr.get("raw") and fr["time"] < rlim:
+                fr["raw"] = False
+    index = {"updated": int(time.time() * 1000), "band": "C13", "ver": VERSION, "satellite": "GOES-19",
+             "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS},
+             "raw": {"enc": 1, "cut": RAW_W, "bounds": [SOUTH, RAW_W, NORTH, EAST]},
+             "frames": frames}
+    kv_put("index.json", json.dumps(index, separators=(",", ":")), "application/json")
+    return frames
+
+def t2_test():
+    """Teste sem gravar no KV: tamanhos e imagens de exemplo em testes/."""
+    global T2_Q
+    k = list_keys(IR_BAND, hours=2)[0]; stamp, ms, when = stamp_of(k)
+    k18 = next((v for v in list_keys(IR_BAND, hours=2, sat="G18") if scan_start(v)[:11] == scan_start(k)[:11]), None)
+    os.makedirs("testes", exist_ok=True)
+    lut = np.frombuffer(raw_lut(), np.uint8).reshape(256, 3)
+    for q in (80, 88, 94):
+        T2_Q = q
+        _, data = process_t2(k, stamp, when, k18, dry=True)
+        hn = int.from_bytes(data[4:8], "little"); head = json.loads(data[8:8 + hn]); base = 8 + hn
+        def tile(z, x, y):
+            o = head["t"].get(f"{z}/{x}/{y}")
+            if not o: return np.zeros((256, 256), np.uint8)
+            return np.array(Image.open(io.BytesIO(data[base + o[0]:base + o[0] + o[1]])).convert("L"))
+        # Erechim: z6 x 22, y 37 (arredores 3x3) e visão geral z3
+        big = np.vstack([np.hstack([tile(6, x, y) for x in (21, 22, 23)]) for y in (36, 37, 38)])
+        Image.fromarray(lut[big]).resize((768 * 2, 768 * 2), Image.NEAREST).save(f"testes/t2_q{q}_z6_rs.png")
+        if q == 88:
+            ov = np.vstack([np.hstack([tile(3, x, y) for x in range(0, 4)]) for y in range(1, 6)])
+            Image.fromarray(lut[ov]).save("testes/t2_z3.png")
+
+def main_t2():
+    ir_keys = list_keys(IR_BAND, hours=T2_HOURS + 1)
+    if not ir_keys:
+        raise SystemExit("Nenhum arquivo GOES-19 encontrado.")
+    newest = stamp_of(ir_keys[0])[1]
+    ir_keys = [k for k in ir_keys if stamp_of(k)[1] >= newest - T2_HOURS * 3600 * 1000][:T2_MAX_FRAMES]
+    index = kv_get_json("index.json") or {}
+    frames = [fr for fr in index.get("frames", []) if fr.get("t2") == T2_VER] if (index.get("t2") or {}).get("v") == T2_VER else []
+    have = {fr["stamp"] for fr in frames}
+    todo = [(k, *stamp_of(k)) for k in ir_keys if stamp_of(k)[0] not in have]
+    if not todo:
+        print("Todos os quadros já estão no site. Nada a fazer."); return
+    todo = todo[:MAX_PER_RUN]   # do mais novo pro mais velho
+    g18_by_start = {}
+    try:
+        for k in list_keys(IR_BAND, hours=T2_HOURS + 1, sat="G18"):
+            g18_by_start[scan_start(k)] = k
+    except Exception as e:
+        print("Lista do GOES-18 falhou:", e)
+    newest_have = max([fr["time"] for fr in frames] or [0])
+    print(f"Faltam {len(todo)} quadro(s) nesta rodada; {len(frames)} já prontos.")
+    dirty = 0
+    for i, (key, stamp, ms, when) in enumerate(todo):
+        st = scan_start(key)
+        k18 = g18_by_start.get(st) or next((v for s_, v in g18_by_start.items() if s_[:11] == st[:11]), None)
+        try:
+            out, _ = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0))
+        except Exception as e:
+            print("  falhou:", e); continue
+        frames.append({"stamp": stamp, "time": ms, "t2": T2_VER, "raw": bool(out.get("raw"))})
+        dirty += 1
+        if i == 0 or dirty >= 3:   # o mais novo aparece logo; depois salva de 3 em 3 (cada gravação conta no limite)
+            frames = save_index_t2(frames); dirty = 0
+    if dirty:
+        frames = save_index_t2(frames)
+    print("Pronto:", len(frames), "quadros no site")
+
+
 # ---------------------------------------------------------------- RAIOS (GLM do GOES-19)
 # V11: a cada ~4 min junta os raios (flashes) dos últimos 30 min sobre a América do Sul
 # e grava UM arquivo pequeno no KV ("glm-recent.json"). O site desenha as cruzinhas no radar.
@@ -814,7 +1023,7 @@ def loop(minutes):
         glm_thread(fim - 30)   # V11: raios rodam junto, numa linha separada
     while True:
         try:
-            main()
+            main_t2() if T2_ON else main()
         except SystemExit as e:
             print(e)
         except Exception as e:
@@ -827,5 +1036,7 @@ if __name__ == "__main__":
     mins = float(os.environ.get("LOOP_MINUTES", "0") or 0)
     if mins > 0:
         loop(mins)
+    elif os.environ.get("SAT_T2_TEST"):
+        t2_test()
     else:
-        main()
+        main_t2() if T2_ON else main()

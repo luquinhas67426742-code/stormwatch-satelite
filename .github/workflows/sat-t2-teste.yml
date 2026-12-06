@@ -1,0 +1,27 @@
+name: Satélite T2 - teste (sem gravar)
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: write
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: robo/requirements.txt
+      - run: pip install -r robo/requirements.txt
+      - run: python robo/satelite.py
+        env:
+          SAT_T2_TEST: "1"
+          PYTHONUNBUFFERED: "1"
+      - name: Salva as imagens
+        run: |
+          git config user.name "stormwatch-robo"; git config user.email "robo@users.noreply.github.com"
+          git add testes/t2_*.png
+          git commit -m "Teste do satélite T2" || exit 0
+          git pull --rebase && git push
