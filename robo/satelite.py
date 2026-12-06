@@ -727,9 +727,9 @@ def main():
 # zoom) e, quando aproxima mais que z6, aumenta o pixel sem borrar (pixel grande de verdade).
 # Fica 24 h de quadros de 10 em 10 min. Só baixa os quadradinhos que aparecem na tela.
 T2_ON = os.environ.get("SAT_T2", "0") == "1"
-T2_VER = "t2a"
+T2_VER = "t2b"
 T2_ZMIN, T2_ZMAX = 2, 6
-T2_Q = int(os.environ.get("SAT_T2_Q", "86"))
+T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
 T2_HOURS = 24
 T2_TTL = (T2_HOURS + 2) * 3600
 T2_MAX_FRAMES = T2_HOURS * 6 + 1
@@ -770,7 +770,7 @@ def t2_down(codes):
     m = np.where(n > 0, s / np.maximum(n, 1), np.nan)
     return raw_encode(m)
 
-T2_FMT = os.environ.get("SAT_T2_FMT", "webp")
+T2_FMT = os.environ.get("SAT_T2_FMT", "avif")
 def t2_tile_bytes(a):
     b = io.BytesIO()
     if T2_FMT == "avif":
