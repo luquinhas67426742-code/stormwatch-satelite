@@ -780,31 +780,31 @@ def t2_tile_bytes(a):
     return b.getvalue()
 
 def make_t2(p, ir_base, west, ak):
-    """Pacote T2: [SWT2][tamanho do cabeçalho][cabeçalho JSON {"t":{"z/x/y":[início,tamanho]}}][quadradinhos WebP]."""
+    """Pacote T2: [SWT2][tamanho do cabeçalho][cabeçalho JSON {"t":{"z/x/y":[início,tamanho]}}][quadradinhos WebP].
+    V3.26: cada zoom é desenhado direto do GOES (pixel mais perto), sem tirar média — nuvem nítida e cor certa."""
     t = time.time()
-    mos = np.zeros((T2_MOS_H, T2_MOS_W), np.uint8)
-    def put(box, k):
-        x0, y0, x1, y1 = box
-        q = raw_encode(k)
-        sub = mos[y0:y1, x0:x1]
-        np.copyto(sub, q, where=(sub == 0) & (q > 0))
-    put(pixel_box(T2_ZMAX, WEST, EAST, SOUTH, NORTH), temp_k(T2_ZMAX, pixel_box(T2_ZMAX, WEST, EAST, SOUTH, NORTH), p, ir_base, west))
-    if ak is not None:
-        try:
-            box = pixel_box(T2_ZMAX, AK_W, AK_E, AK_S, AK_N)
-            put(box, temp_k(T2_ZMAX, box, ak[1], ak[0], None))
-        except Exception as e:
-            print("  Alasca (t2) falhou:", e)
-    t_draw = time.time() - t
-    tiles, blobs, off, cur = {}, [], 0, mos
+    tiles, blobs, off = {}, [], 0
     y_cut = None
     if T2_Z6_SOUTH_OF < 89:
         N = 256 * 2 ** T2_ZMAX
         y_cut = int((1 - merc_y(T2_Z6_SOUTH_OF) / math.pi) / 2 * N) // 256
     sizes = {}
     for z in range(T2_ZMAX, T2_ZMIN - 1, -1):
-        if z < T2_ZMAX:
-            cur = t2_down(cur)
+        sh = T2_ZMAX - z
+        cur = np.zeros((T2_MOS_H >> sh, T2_MOS_W >> sh), np.uint8)
+        def put(box, k):
+            x0, y0, x1, y1 = box
+            q = raw_encode(k)
+            sub = cur[y0:y1, x0:x1]
+            np.copyto(sub, q, where=(sub == 0) & (q > 0))
+        box = pixel_box(z, WEST, EAST, SOUTH, NORTH)
+        put(box, temp_k(z, box, p, ir_base, west))
+        if ak is not None:
+            try:
+                box = pixel_box(z, AK_W, AK_E, AK_S, AK_N)
+                put(box, temp_k(z, box, ak[1], ak[0], None))
+            except Exception as e:
+                print("  Alasca (t2) falhou:", e)
         H, W = cur.shape
         for ty in range(H // 256):
             if z == T2_ZMAX and y_cut is not None and ty < y_cut:
@@ -816,10 +816,11 @@ def make_t2(p, ir_base, west, ak):
                 b = t2_tile_bytes(a)
                 tiles[f"{z}/{tx}/{ty}"] = [off, len(b)]; blobs.append(b); off += len(b)
                 sizes[z] = sizes.get(z, 0) + len(b)
+        del cur
     head = json.dumps({"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "t": tiles}, separators=(",", ":")).encode()
     data = b"SWT2" + len(head).to_bytes(4, "little") + head + b"".join(blobs)
     print(f"  T2: {len(tiles)} quadradinhos, {len(data)/1e6:.2f} MB (" + ", ".join(f"z{z} {s/1e6:.2f}" for z, s in sorted(sizes.items())) +
-          f"), desenho {t_draw:.1f}s, total {time.time()-t:.1f}s")
+          f"), total {time.time()-t:.1f}s")
     return data
 
 def t2_lut_b64():
