@@ -1,0 +1,11 @@
+name: verificar apk
+on: push
+jobs:
+  v:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/apksigner verify --verbose --print-certs Inflow.apk
+          $BT/aapt dump badging Inflow.apk | head -5
