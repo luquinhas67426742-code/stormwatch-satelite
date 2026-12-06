@@ -27,11 +27,12 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 4
+VERSION = 5
 NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024
 GFS_HOST = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
+GEFS_HOST = "https://noaa-gefs-pds.s3.amazonaws.com"   # média do conjunto GEFS: a rodada das 00 UTC vai até 35 dias
 
 # codificação de cada campo (o site lê isto do índice): lin -> v = lo + q*step ; sq -> v = (q/k)^2
 ENC = {
@@ -161,7 +162,7 @@ NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prms
          "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust", "fg310": "gust", "10fg3": "gust", "10fg6": "gust", "fg3": "gust",
          "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm",
          "mx2t3": "tmax", "mx2t6": "tmax", "tmax": "tmax", "mn2t3": "tmin", "mn2t6": "tmin", "tmin": "tmin",
-         "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw"}
+         "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw", "2r": "rh2"}
 
 def crop_grib(blob, factor=1, tag="m"):
     """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
@@ -336,6 +337,55 @@ def gfs_step(run, fh):
         return None
     return crop_grib(blob, 1, "gfs")
 
+# ---------------------------------------------------------------- GEFS (tendência até 35 dias)
+GEFS_WANT = {("TMP", "2 m above ground"), ("RH", "2 m above ground"), ("UGRD", "10 m above ground"),
+             ("VGRD", "10 m above ground"), ("PRMSL", "mean sea level"), ("TMAX", "2 m above ground"),
+             ("TMIN", "2 m above ground"), ("TCDC", "entire atmosphere"), ("CAPE", "180-0 mb above ground")}
+
+def gefs_url(run, fh):
+    return f"{GEFS_HOST}/gefs.{run:%Y%m%d}/00/atmos/pgrb2ap5/geavg.t00z.pgrb2a.0p50.f{fh:03d}"
+
+def gefs_latest():
+    """Rodada 00 UTC mais nova da média do GEFS que já chegou ao fim (hora 840 = 35 dias)."""
+    today = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    for back in range(0, 3):
+        run = today - dt.timedelta(days=back)
+        if get(gefs_url(run, 840) + ".idx") is not None:
+            return run
+        print("GEFS", run.strftime("%Y-%m-%d 00z"), "ainda sem a hora 840")
+    return None
+
+def gefs_step(run, fh):
+    r = get(gefs_url(run, fh) + ".idx")
+    if r is None:
+        return None
+    lines = [l.split(":") for l in r.text.splitlines() if l.count(":") >= 5]
+    parts = []
+    for k, l in enumerate(lines):
+        apcp = l[3] == "APCP" and l[4] == "surface" and l[5].startswith(f"{fh - 6}-{fh} hour acc")
+        if (l[3], l[4]) in GEFS_WANT or apcp:
+            a = int(l[1])
+            b = int(lines[k + 1][1]) - 1 if k + 1 < len(lines) else None
+            parts.append((a, b))
+    if not parts:
+        return None
+    merged = []
+    for a, b in sorted(parts):
+        if merged and merged[-1][1] is not None and a <= merged[-1][1] + 1:
+            merged[-1][1] = b if b is None else max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blob = fetch_ranges(gefs_url(run, fh), merged)
+    if blob is None:
+        return None
+    raw, shape = crop_grib(blob, 2, "gefs")          # 0,5° -> 1°
+    t, rh = raw.get("2t"), raw.get("rh2")
+    if t is not None and rh is not None:              # ponto de orvalho pela fórmula de Magnus
+        tc = t - 273.15
+        g = np.log(np.clip(rh, 1, 100) / 100) + 17.62 * tc / (243.12 + tc)
+        raw["2d"] = 243.12 * g / (17.62 - g) + 273.15
+    return raw, shape
+
 # ---------------------------------------------------------------- pacote
 class Packer:
     def __init__(self, stamp):
@@ -463,7 +513,28 @@ def main():
             pr = None if raw.get("prate") is None else np.clip(raw["prate"] * 3600, 0, None)
             cpr = None if raw.get("cprat") is None else np.clip(raw["cprat"] * 3600, 0, None)
             add_step(packer, steps, 2, fh, valid, finish(raw, pr, cpr), shape)
+            last_valid = max(last_valid, valid)
             print(f"  GFS {fh:3d} h")
+    # GEFS (média dos 31 membros) depois do GFS, de 6 em 6 h, até 35 dias. É só tendência.
+    erun = gefs_latest() if last_valid is not None else None
+    if erun is not None:
+        print("GEFS", erun.strftime("%Y%m%d 00z"))
+        for fh in range(6, 841, 6):
+            vt = erun + dt.timedelta(hours=fh)
+            valid = int(vt.timestamp() * 1000)
+            if valid <= last_valid:
+                continue
+            got = gefs_step(erun, fh)
+            if got is None:
+                print("  GEFS hora", fh, "faltou"); continue
+            raw, shape = got
+            if len(tiers) == 3:
+                tiers.append(grid_meta(1.0, shape, "GEFS", "NOAA GEFS média 1°"))
+            if len(tiers) < 4:
+                print("  GEFS sem a grade do GFS antes; pulei"); break
+            pr = None if raw.get("tp") is None else np.clip(raw["tp"] / 6, 0, None)
+            add_step(packer, steps, 3, fh, valid, finish(raw, pr), shape)
+        print("  GEFS até", (erun + dt.timedelta(hours=840)).strftime("%d/%m"), "·", sum(1 for s in steps if s["tier"] == 3), "horas")
     t0 = time.time()
     tiles = build_tiles(packer, tiers)
     print(f"  série por ponto: {tiles['ny']}x{tiles['nx']} blocos em {time.time()-t0:.0f}s")
@@ -475,9 +546,10 @@ def main():
         keys.append(key)
         print("  pacote", key, f"{len(c)/1e6:.1f} MB")
     index = {"version": VERSION, "stamp": stamp, "run": int(run.timestamp() * 1000), "made": int(time.time() * 1000),
-             "gfsRun": int(grun.timestamp() * 1000) if grun else None, "keys": keys, "tiers": tiers,
+             "gfsRun": int(grun.timestamp() * 1000) if grun else None,
+             "gefsRun": int(erun.timestamp() * 1000) if erun else None, "keys": keys, "tiers": tiers,
              "enc": ENC, "vars": VARS, "steps": steps, "tiles": tiles,
-             "source": "ECMWF IFS (dados abertos, CC BY 4.0) · NOAA GFS (domínio público)"}
+             "source": "ECMWF IFS (dados abertos, CC BY 4.0) · NOAA GFS e GEFS (domínio público)"}
     kv_put("wx2-index.json", json.dumps(index, separators=(",", ":")), "application/json")
     if old and old.get("stamp") != stamp:
         for k in old.get("keys", []):
