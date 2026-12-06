@@ -770,8 +770,14 @@ def t2_down(codes):
     m = np.where(n > 0, s / np.maximum(n, 1), np.nan)
     return raw_encode(m)
 
+T2_FMT = os.environ.get("SAT_T2_FMT", "webp")
 def t2_tile_bytes(a):
-    b = io.BytesIO(); Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4); return b.getvalue()
+    b = io.BytesIO()
+    if T2_FMT == "avif":
+        Image.fromarray(a, "L").save(b, "AVIF", quality=T2_Q, speed=int(os.environ.get("SAT_T2_SPEED", "7")))
+    else:
+        Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4)
+    return b.getvalue()
 
 def make_t2(p, ir_base, west, ak):
     """Pacote T2: [SWT2][tamanho do cabeçalho][cabeçalho JSON {"t":{"z/x/y":[início,tamanho]}}][quadradinhos WebP]."""
@@ -872,25 +878,25 @@ def save_index_t2(frames):
 
 def t2_test():
     """Teste sem gravar no KV: tamanhos e imagens de exemplo em testes/."""
-    global T2_Q
+    global T2_Q, T2_FMT
     k = list_keys(IR_BAND, hours=2)[0]; stamp, ms, when = stamp_of(k)
     k18 = next((v for v in list_keys(IR_BAND, hours=2, sat="G18") if scan_start(v)[:11] == scan_start(k)[:11]), None)
     os.makedirs("testes", exist_ok=True)
     lut = np.frombuffer(raw_lut(), np.uint8).reshape(256, 3)
-    for q in (80, 88, 94):
-        T2_Q = q
-        _, data = process_t2(k, stamp, when, k18, dry=True)
+    for fmt, q in [x.split(":") for x in os.environ.get("SAT_T2_TRY", "webp:88").split(",")]:
+        T2_FMT, T2_Q = fmt, int(q)
+        print("== formato", fmt, "qualidade", q)
+        try:
+            _, data = process_t2(k, stamp, when, k18, dry=True)
+        except Exception as e:
+            print("  falhou:", e); continue
         hn = int.from_bytes(data[4:8], "little"); head = json.loads(data[8:8 + hn]); base = 8 + hn
         def tile(z, x, y):
             o = head["t"].get(f"{z}/{x}/{y}")
             if not o: return np.zeros((256, 256), np.uint8)
             return np.array(Image.open(io.BytesIO(data[base + o[0]:base + o[0] + o[1]])).convert("L"))
-        # Erechim: z6 x 22, y 37 (arredores 3x3) e visão geral z3
         big = np.vstack([np.hstack([tile(6, x, y) for x in (21, 22, 23)]) for y in (36, 37, 38)])
-        Image.fromarray(lut[big]).resize((768 * 2, 768 * 2), Image.NEAREST).save(f"testes/t2_q{q}_z6_rs.png")
-        if q == 88:
-            ov = np.vstack([np.hstack([tile(3, x, y) for x in range(0, 4)]) for y in range(1, 6)])
-            Image.fromarray(lut[ov]).save("testes/t2_z3.png")
+        Image.fromarray(lut[big]).save(f"testes/t2_{fmt}{q}_z6_rs.png")
 
 def main_t2():
     ir_keys = list_keys(IR_BAND, hours=T2_HOURS + 1)

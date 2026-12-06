@@ -18,6 +18,8 @@ jobs:
       - run: python robo/satelite.py
         env:
           SAT_T2_TEST: "1"
+          SAT_T2_Z6_N: "50"
+          SAT_T2_TRY: "webp:88,webp:92,avif:60,avif:70,avif:80"
           PYTHONUNBUFFERED: "1"
       - name: Salva as imagens
         run: |
