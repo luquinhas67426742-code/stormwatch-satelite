@@ -1,16 +1,15 @@
-import json, requests
-UA = {"user-agent": "Inflow weather site test", "accept": "application/geo+json"}
-r = requests.get("https://api.weather.gov/alerts/active?event=Tornado%20Warning,Severe%20Thunderstorm%20Warning", headers=UA, timeout=30)
-print("NWS", r.status_code, r.headers.get("access-control-allow-origin"))
-j = r.json(); fs = j.get("features", [])
-print("avisos:", len(fs))
-for f in fs[:2]:
-    p = f["properties"]; print(p["event"], (f.get("geometry") or {}).get("type"), p.get("ends"), json.dumps(p.get("parameters"))[:300])
-r = requests.get("https://mesonet.agron.iastate.edu/geojson/nexrad_attr.py", headers={"user-agent": UA["user-agent"]}, timeout=30)
-print("IEM", r.status_code, r.headers.get("access-control-allow-origin"), len(r.content))
-j = r.json(); fs = j.get("features", [])
-print("atributos:", len(fs))
-for f in fs[:3]:
-    print(json.dumps(f)[:400])
-inter = [f for f in fs if str(f["properties"].get("tvs", f["properties"].get("TVS"))) not in ("NONE", "None", "") or str(f["properties"].get("meso", f["properties"].get("MESO"))) not in ("NONE", "None", "")]
-print("com tvs/meso:", len(inter)); [print(json.dumps(f["properties"])[:300]) for f in inter[:3]]
+import json, requests, datetime as dt
+H = {"user-agent": "Inflow weather site test"}
+def show(name, url, n=600):
+    try:
+        r = requests.get(url, headers=H, timeout=40)
+        print("==", name, r.status_code, r.headers.get("content-type"), r.headers.get("access-control-allow-origin"), len(r.content))
+        print(r.text[:n].replace("\n", " | "))
+    except Exception as e:
+        print("==", name, "ERRO", e)
+show("metar", "https://aviationweather.gov/api/data/metar?bbox=-35,-60,-20,-45&format=json", 900)
+d = dt.datetime.utcnow(); h = 12 if d.hour >= 14 else 0; ts = d.strftime("%Y%m%d") + f"{h:02d}00"
+for st in ("SBPA", "SBCT", "83971", "83840"):
+    show("iem raob " + st, f"https://mesonet.agron.iastate.edu/json/raob.py?ts={ts}&station={st}", 500)
+show("uwyo wsgi", f"https://weather.uwyo.edu/wsgi/sounding?datetime={d:%Y-%m-%d} {h:02d}:00:00&id=83840&type=TEXT:LIST&src=UNKNOWN", 700)
+show("uwyo cgi", f"https://weather.uwyo.edu/cgi-bin/sounding?region=samer&TYPE=TEXT%3ALIST&YEAR={d:%Y}&MONTH={d:%m}&FROM={d:%d}{h:02d}&TO={d:%d}{h:02d}&STNM=83840", 700)
