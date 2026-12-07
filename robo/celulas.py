@@ -159,15 +159,16 @@ def analyse(tk, prev_tk, dt_min, f10, f30):
     for c in now:
         n10 = flashes_in(lab, c["k"], f10); n20 = flashes_in(lab, c["k"], f30)
         prev10 = n20 / 2.0
-        jump = n10 >= 10 and n10 >= 2 * max(prev10, 3)
+        jump = n10 >= 15 and n10 >= 2 * max(prev10, 5)
         la0, _ = to_latlon(c["ci"], c["cj"])
-        trop = abs(la0) < 15        # nos trópicos os topos são sempre mais frios: exige mais
-        ot = c["ot"][0] if c["ot"] and c["ot"][0][2] > (9 if trop else 6) else None
-        hail = bool(ot) and ot[2] > 8 and abs(la0) > 12 and c["tmin"] < 200 and n10 >= 40
+        trop = abs(la0) < 15        # nos trópicos os topos são sempre mais frios e com raio: exige bem mais
+        ot = c["ot"][0] if c["ot"] and c["ot"][0][2] > (12 if trop else 10) else None
+        # V3.64: mais rigoroso (antes chuva comum virava "forte" e forte virava "severa")
+        hail = bool(ot) and abs(la0) > 12 and c["tmin"] < 198 and n10 >= 60
         lvl = 0
-        if c["tmin"] < (208 if trop else 213) and n10 >= (15 if trop else 5): lvl = 1
-        if (ot and n10 >= 5) or n10 >= (80 if trop else 30): lvl = 2
-        if (ot and jump) or hail or (jump and n10 >= (80 if trop else 40)): lvl = 3
+        if c["tmin"] < (203 if trop else 208) and n10 >= (40 if trop else 15): lvl = 1
+        if lvl and ((ot and n10 >= (80 if trop else 30)) or n10 >= (200 if trop else 100)): lvl = 2
+        if lvl == 2 and ((ot and jump and n10 >= 60) or (hail and n10 >= 80)): lvl = 3
         if lvl == 0:
             continue
         la, lo = to_latlon(c["ci"], c["cj"])
