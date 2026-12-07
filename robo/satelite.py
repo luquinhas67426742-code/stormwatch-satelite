@@ -755,7 +755,14 @@ def cel_update(key, ms):
         ks = [k for k in list_keys_hour(IR_BAND, when) if stamp_of(k)[2].minute == when.minute]
         if ks:
             prev = C.tk_grid(ks[0]); dtm = 10
+    if sum(len(v) for v in _glm_cache.values()) < 500:   # V3.64: robô acabou de começar: busca os raios antes (sem raio as células saem erradas)
+        try:
+            glm_update(write=False)
+        except Exception as e:
+            print("  células: raios falharam:", e)
     pts = [p for k in sorted(_glm_cache) for p in _glm_cache[k]]
+    if not pts:
+        print("  células: sem raios ainda, pulando"); return
     a = np.array([(la, lo, tt) for la, lo, tt in pts], np.float64).reshape(-1, 3)
     f10 = a[(a[:, 2] >= ms - 5 * 60000) & (a[:, 2] < ms + 5 * 60000)][:, :2] if len(a) else a[:, :2]
     f30 = a[(a[:, 2] >= ms - 25 * 60000) & (a[:, 2] < ms - 5 * 60000)][:, :2] if len(a) else a[:, :2]
@@ -1156,7 +1163,7 @@ def glm_read(key):
     t = glm_time(key) + 10000   # meio do arquivo de 20 s
     return [(round(float(a), 4), round(float(b), 4), t) for a, b in zip(lat[ok], lon[ok])]
 
-def glm_update():
+def glm_update(write=True):
     now = dt.datetime.now(dt.timezone.utc); now_ms = int(now.timestamp() * 1000)
     keys = [k for k in glm_list(now) if now_ms - glm_time(k) <= GLM_WINDOW * 1000]
     for k in list(_glm_cache):
@@ -1178,6 +1185,8 @@ def glm_update():
     newest = max(glm_time(k) for k in keys) + 20000
     body = json.dumps({"made": now_ms, "s": 1000, "base": base, "newest": newest, "window": GLM_WINDOW, "n": len(pts), "p": flat},
                       separators=(",", ":")).encode()
+    if not write:
+        return
     kv_put("glm-recent.json", body, "application/json", 3600)
     print(f"  raio: {len(pts)} raios na última hora ({len(new)} arquivos novos), {len(body)/1e3:.0f} kB")
 
