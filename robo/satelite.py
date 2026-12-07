@@ -727,6 +727,7 @@ def main():
 # zoom) e, quando aproxima mais que z6, aumenta o pixel sem borrar (pixel grande de verdade).
 # Fica 24 h de quadros de 10 em 10 min. Só baixa os quadradinhos que aparecem na tela.
 T2_ON = os.environ.get("SAT_T2", "0") == "1"
+COR_ON = os.environ.get("SAT_COR", "0") == "1"   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
 T2_VER = "t2b"
 T2_ZMIN, T2_ZMAX = 2, 6
 T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
@@ -874,6 +875,14 @@ def save_index_t2(frames):
              "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS, "fmt": T2_FMT},
              "raw": {"enc": 1, "cut": RAW_W, "bounds": [SOUTH, RAW_W, NORTH, EAST]},
              "frames": frames}
+    if COR_ON:
+        try:
+            import cor
+            cf = cor.index_field()
+            if cf: index["cor"] = cf
+            cor.DIRTY = False
+        except Exception as e:
+            print("  índice da cor falhou:", e)
     kv_put("index.json", json.dumps(index, separators=(",", ":")), "application/json")
     return frames
 
@@ -910,6 +919,13 @@ def main_t2():
     have = {fr["stamp"] for fr in frames}
     todo = [(k, *stamp_of(k)) for k in ir_keys if stamp_of(k)[0] not in have]
     if not todo:
+        if COR_ON:
+            try:
+                import cor
+                if cor.DIRTY:
+                    save_index_t2(frames); print("Índice salvo (cor nova).")
+            except Exception as e:
+                print("  índice da cor falhou:", e)
         print("Todos os quadros já estão no site. Nada a fazer."); return 0
     full = len(todo) > MAX_PER_RUN
     todo = todo[:MAX_PER_RUN]   # do mais novo pro mais velho
@@ -1032,8 +1048,17 @@ def loop(minutes):
         glm_thread(fim - 30)   # V11: raios rodam junto, numa linha separada
     while True:
         more = 0
+        cor_left = 0
+        if COR_ON:
+            try:
+                import cor
+                cor_left = cor.step(3)
+            except Exception as e:
+                print("Cor natural falhou:", e)
         try:
             more = (main_t2() if T2_ON else main()) or 0
+            if cor_left > 0 and more < MAX_PER_RUN:
+                more = MAX_PER_RUN   # ainda enchendo a cor: emenda direto
         except SystemExit as e:
             print(e)
         except Exception as e:

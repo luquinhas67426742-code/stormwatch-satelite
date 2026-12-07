@@ -18,10 +18,11 @@ COR_VER = "c1"
 PRODUCT = "ABI-L2-MCMIPF"
 ZMIN, ZMAX = 2, 6
 HOURS = float(os.environ.get("COR_HOURS", "12"))
-TTL = int((HOURS + 2) * 3600)
-MAX_FRAMES = int(HOURS * 6) + 1
+EVERY = int(os.environ.get("COR_EVERY", "20"))   # 1 quadro a cada 20 min: metade das gravações no KV (limite diário grátis)
+TTL = int((HOURS + 0.6) * 3600)
+MAX_FRAMES = int(HOURS * 60 / EVERY) + 1
 MAX_PER_RUN = 6
-Q = int(os.environ.get("COR_Q", "62"))
+Q = int(os.environ.get("COR_Q", "74"))
 SPEED = int(os.environ.get("COR_SPEED", "7"))
 # área (a mesma do infravermelho, só o GOES-19)
 W_, E_, S_, N_ = -135.0, -25.0, -57.0, 60.0
@@ -168,43 +169,44 @@ def process(key, stamp, when, dry=False):
         S.kv_put(f"cor-{stamp}-{COR_VER}.pack", data, "application/octet-stream", TTL)
     return data, levels
 
-def save_index(frames):
+DIRTY = False
+FRAMES = None   # quadros prontos (vão junto no index.json do T2: economiza gravações no KV)
+
+def prune(frames):
     frames = sorted({fr["stamp"]: fr for fr in frames}.values(), key=lambda fr: fr["time"])
     if frames:
         lim = frames[-1]["time"] - HOURS * 3600 * 1000 - 60000
         frames = [fr for fr in frames if fr["time"] >= lim]
-    index = {"updated": int(time.time() * 1000), "satellite": "GOES-19", "v": COR_VER, "zmin": ZMIN, "zmax": ZMAX,
-             "hours": HOURS, "fmt": "avif", "z6": list(Z6_BOX), "frames": frames}
-    S.kv_put("cor.json", json.dumps(index, separators=(",", ":")), "application/json")
     return frames
 
-def main():
+def index_field():
+    if not FRAMES:
+        return None
+    return {"v": COR_VER, "zmin": ZMIN, "zmax": ZMAX, "hours": HOURS, "fmt": "avif", "z6": list(Z6_BOX), "frames": FRAMES}
+
+def step(max_new=2):
+    """Faz até max_new quadros novos (do mais novo pro mais velho). Quem grava o índice é o T2."""
+    global FRAMES, DIRTY
+    if FRAMES is None:
+        idx = S.kv_get_json("index.json") or {}
+        c = idx.get("cor") or {}
+        FRAMES = c.get("frames", []) if c.get("v") == COR_VER else []
     keys = list_keys(HOURS + 1)
     if not keys:
-        raise SystemExit("Nenhum arquivo MCMIPF encontrado.")
+        return 0
     newest = S.stamp_of(keys[0])[1]
-    keys = [k for k in keys if S.stamp_of(k)[1] >= newest - HOURS * 3600 * 1000][:MAX_FRAMES]
-    index = S.kv_get_json("cor.json") or {}
-    frames = [fr for fr in index.get("frames", []) if index.get("v") == COR_VER]
-    have = {fr["stamp"] for fr in frames}
+    keys = [k for k in keys if S.stamp_of(k)[1] >= newest - HOURS * 3600 * 1000 and S.stamp_of(k)[2].minute % EVERY < 10][:MAX_FRAMES]
+    have = {fr["stamp"] for fr in FRAMES}
     todo = [(k, *S.stamp_of(k)) for k in keys if S.stamp_of(k)[0] not in have]
-    if not todo:
-        print("Cor: nada novo."); return 0
-    full = len(todo) > MAX_PER_RUN
-    todo = todo[:MAX_PER_RUN]
-    dirty = 0
-    for i, (key, stamp, ms, when) in enumerate(todo):
+    done = 0
+    for key, stamp, ms, when in todo[:max_new]:
         try:
             process(key, stamp, when)
         except Exception as e:
-            print("  falhou:", e); continue
-        frames.append({"stamp": stamp, "time": ms}); dirty += 1
-        if i == 0 or dirty >= 2:
-            frames = save_index(frames); dirty = 0
-    if dirty:
-        frames = save_index(frames)
-    print("Cor pronta:", len(frames), "quadros")
-    return MAX_PER_RUN if full else 1
+            print("  cor falhou:", e); continue
+        FRAMES.append({"stamp": stamp, "time": ms}); done += 1; DIRTY = True
+    FRAMES = prune(FRAMES)
+    return len(todo) - done
 
 def test():
     """Sem gravar: 3 horários (dia, fim de tarde, noite) -> imagens em testes/."""
@@ -226,23 +228,8 @@ def test():
         if o:
             Image.open(io.BytesIO(data[8 + hn + o[0]:8 + hn + o[0] + o[1]])).save(f"testes/cor_{hh:02d}_tile_avif.png")
 
-def loop(minutes):
-    fim = time.time() + minutes * 60
-    while True:
-        more = 0
-        try:
-            more = main() or 0
-        except SystemExit as e:
-            print(e)
-        except Exception as e:
-            print("Rodada falhou:", e)
-        if time.time() + (60 if more >= MAX_PER_RUN else 120) > fim:
-            break
-        time.sleep(5 if more >= MAX_PER_RUN else 120)
-
 if __name__ == "__main__":
     if os.environ.get("COR_TEST"):
         test()
     else:
-        mins = float(os.environ.get("LOOP_MINUTES", "0") or 0)
-        loop(mins) if mins > 0 else main()
+        print("faltam", step(1))
