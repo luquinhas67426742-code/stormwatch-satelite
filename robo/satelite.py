@@ -737,7 +737,32 @@ def main():
 # zoom) e, quando aproxima mais que z6, aumenta o pixel sem borrar (pixel grande de verdade).
 # Fica 24 h de quadros de 10 em 10 min. Só baixa os quadradinhos que aparecem na tela.
 T2_ON = os.environ.get("SAT_T2", "0") == "1"
-COR_ON = os.environ.get("SAT_COR", "0") == "1"   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
+COR_ON = os.environ.get("SAT_COR", "0") == "1"
+CEL_ON = os.environ.get("SAT_CEL", "1") == "1"   # V3.54: células de tempestade (robo/celulas.py), vão dentro do index.json
+CEL = None
+_CEL_PREV = None
+
+def cel_update(key, ms):
+    """Acha as células no quadro mais novo (topo frio + raios + movimento) e guarda pra ir no índice."""
+    global CEL, _CEL_PREV
+    import celulas as C
+    t = time.time()
+    tk = C.tk_grid(key)
+    prev = _CEL_PREV[1] if _CEL_PREV and 5 * 60000 <= ms - _CEL_PREV[0] <= 25 * 60000 else None
+    dtm = (ms - _CEL_PREV[0]) / 60000 if prev is not None else 10
+    if prev is None:   # pega o quadro 10 min antes
+        when = dt.datetime.utcfromtimestamp(ms / 1000) - dt.timedelta(minutes=10)
+        ks = [k for k in list_keys_hour(IR_BAND, when) if stamp_of(k)[2].minute == when.minute]
+        if ks:
+            prev = C.tk_grid(ks[0]); dtm = 10
+    pts = [p for k in sorted(_glm_cache) for p in _glm_cache[k]]
+    a = np.array([(la, lo, tt) for la, lo, tt in pts], np.float64).reshape(-1, 3)
+    f10 = a[(a[:, 2] >= ms - 5 * 60000) & (a[:, 2] < ms + 5 * 60000)][:, :2] if len(a) else a[:, :2]
+    f30 = a[(a[:, 2] >= ms - 25 * 60000) & (a[:, 2] < ms - 5 * 60000)][:, :2] if len(a) else a[:, :2]
+    res = C.analyse(tk, prev, dtm, f10, f30)[:120]
+    _CEL_PREV = (ms, tk)
+    CEL = {"v": C.CEL_VER, "t": ms, "lead": C.LEAD_MIN, "glm": int(len(f10)), "c": res}
+    print(f"  células: {len(res)} (raios {len(f10)}/{len(f30)}) em {time.time()-t:.0f}s")   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
 T2_VER = "t2b"
 T2_ZMIN, T2_ZMAX = 2, 6
 T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
@@ -913,6 +938,8 @@ def save_index_t2(frames):
                     "long": {"v": T2L_VER, "zmax": T2L_ZMAX, "hours": T2L_HOURS, "frames": LONG or []}},
              "raw": {"enc": 1, "cut": RAW_W, "bounds": [SOUTH, RAW_W, NORTH, EAST]},
              "frames": frames}
+    if CEL_ON and CEL and time.time() * 1000 - CEL["t"] < 40 * 60000:
+        index["cel"] = CEL
     if COR_ON:
         try:
             import cor
@@ -1024,6 +1051,11 @@ def main_t2():
                     long_add(stamp, ms, data)
                 except Exception as e:
                     print("  período longo falhou:", e)
+            if i == 0 and ms >= newest_have and CEL_ON:
+                try:
+                    cel_update(key, ms)
+                except Exception as e:
+                    print("  células falharam:", e)
         except Exception as e:
             print("  falhou:", e); continue
         frames.append({"stamp": stamp, "time": ms, "t2": T2_VER, "raw": bool(out.get("raw"))})
