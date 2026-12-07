@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import satelite as S
 
 CEL_VER = "c1"
-W_, E_, S_, N_ = -82.0, -34.0, -56.0, 13.0
+W_, E_, S_, N_ = -130.0, -30.0, -56.0, 55.0   # V3.57: todas as Américas que o GOES-19 vê
 RES = 0.02                       # ~2 km
 T_CELL = 221.0                   # -52 °C
 MIN_PX = 80                      # ~320 km²
@@ -161,9 +161,9 @@ def analyse(tk, prev_tk, dt_min, f10, f30):
         prev10 = n20 / 2.0
         jump = n10 >= 10 and n10 >= 2 * max(prev10, 3)
         la0, _ = to_latlon(c["ci"], c["cj"])
-        trop = la0 > -15            # nos trópicos os topos são sempre mais frios: exige mais
+        trop = abs(la0) < 15        # nos trópicos os topos são sempre mais frios: exige mais
         ot = c["ot"][0] if c["ot"] and c["ot"][0][2] > (9 if trop else 6) else None
-        hail = bool(ot) and ot[2] > 8 and la0 < -12 and c["tmin"] < 200 and n10 >= 40
+        hail = bool(ot) and ot[2] > 8 and abs(la0) > 12 and c["tmin"] < 200 and n10 >= 40
         lvl = 0
         if c["tmin"] < (208 if trop else 213) and n10 >= (15 if trop else 5): lvl = 1
         if (ot and n10 >= 5) or n10 >= (80 if trop else 30): lvl = 2

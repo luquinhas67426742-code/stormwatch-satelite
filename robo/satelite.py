@@ -759,7 +759,7 @@ def cel_update(key, ms):
     a = np.array([(la, lo, tt) for la, lo, tt in pts], np.float64).reshape(-1, 3)
     f10 = a[(a[:, 2] >= ms - 5 * 60000) & (a[:, 2] < ms + 5 * 60000)][:, :2] if len(a) else a[:, :2]
     f30 = a[(a[:, 2] >= ms - 25 * 60000) & (a[:, 2] < ms - 5 * 60000)][:, :2] if len(a) else a[:, :2]
-    res = C.analyse(tk, prev, dtm, f10, f30)[:120]
+    res = C.analyse(tk, prev, dtm, f10, f30)[:220]
     # V3.55: rastro — liga cada célula com a mais perto do quadro anterior (até 6 posições = ~1 h)
     if CEL and 5 * 60000 <= ms - CEL["t"] <= 25 * 60000:
         for c in res:
