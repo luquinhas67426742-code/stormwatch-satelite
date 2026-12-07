@@ -139,8 +139,8 @@ def polygon(c, la, lo):
     def pt(e, n):
         return [round(la + n / KM_LAT, 3), round(lo + e / (KM_LAT * math.cos(math.radians(la))), 3)]
     if not v or math.hypot(*v) < 0.08:   # parada (< 5 km/h): área em volta
-        rr = r * 1.25
-        return [pt(rr * math.cos(a), rr * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 9)[:-1]], None
+        rr = r * 1.1   # V3.55: parada = quadrado (nada de círculo)
+        return [pt(-rr, rr), pt(rr, rr), pt(rr, -rr), pt(-rr, -rr)], None
     sp = math.hypot(*v); ue, un = v[0] / sp, v[1] / sp; pe, pn = -un, ue
     run = sp * LEAD_MIN
     back, front = r * 0.9, r + run
