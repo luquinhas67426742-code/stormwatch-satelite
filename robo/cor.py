@@ -71,7 +71,7 @@ def colors(LAT, LON, gx, gy, B, when):
     ok = np.isfinite(c13)
     tk = np.nan_to_num(c13, nan=300.0)
     cz = S.cos_zenith(LAT, LON, when)
-    wday = smooth((cz + 0.02) / 0.16)
+    wday = smooth((cz - 0.02) / 0.20)
     h, w = LAT.shape
     rgb = np.zeros((h, w, 3), np.float32)
     # ---- noite: nuvens pelo infravermelho
@@ -85,13 +85,13 @@ def colors(LAT, LON, gx, gy, B, when):
         r = np.nan_to_num(B.g["C02"].sample(gx, gy), nan=0.0)
         b = np.nan_to_num(B.g["C01"].sample(gx, gy), nan=0.0)
         n = np.nan_to_num(B.g["C03"].sample(gx, gy), nan=0.0)
-        czc = np.clip(cz, 0.08, 1.0); cv = view_cos(LAT, LON)
-        air = 1.0 / czc + 1.0 / cv
+        czc = np.clip(cz, 0.22, 1.0); cv = view_cos(LAT, LON)
+        air = np.minimum(1.0 / czc + 1.0 / cv, 6.0)
         # Rayleigh (céu azulado) aproximado, para o chão não ficar lavado de azul
         r = r - RAYK * 0.058 * 0.11 * air
         b = b - RAYK * 0.19 * 0.11 * air
         n = n - RAYK * 0.02 * 0.11 * air
-        r, b, n = r / czc, b / czc, n / czc
+        r, b, n = np.maximum(r, 0) / czc, np.maximum(b, 0) / czc, np.maximum(n, 0) / czc
         g = 0.45 * r + 0.10 * n + 0.45 * b
         day = np.stack([tc_curve(r), tc_curve(g), tc_curve(b)], -1)
         rgb = night * (1 - wday[..., None]) + day * wday[..., None]
