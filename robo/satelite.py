@@ -773,7 +773,37 @@ def cel_update(key, ms):
                 c["tr"] = (best[1].get("tr", []) + [best[1]["c"]])[-6:]
     _CEL_PREV = (ms, tk)
     CEL = {"v": C.CEL_VER, "t": ms, "lead": C.LEAD_MIN, "glm": int(len(f10)), "c": res}
-    print(f"  células: {len(res)} (raios {len(f10)}/{len(f30)}) em {time.time()-t:.0f}s")   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
+    print(f"  células: {len(res)} (raios {len(f10)}/{len(f30)}) em {time.time()-t:.0f}s")
+    try:
+        cel_publish(CEL)
+    except Exception as e:
+        print("  células: publicar no GitHub falhou:", e)
+
+_CEL_SHA = None
+def cel_publish(obj):
+    """V3.57: as células vão pro GitHub (ramo 'dados', arquivo cel.json) — não gasta gravação do Cloudflare."""
+    global _CEL_SHA
+    import base64
+    tok, repo = os.environ.get("GH_TOKEN"), os.environ.get("GH_REPO")
+    if not tok or not repo:
+        return
+    h = {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"}
+    url = f"https://api.github.com/repos/{repo}/contents/cel.json"
+    if _CEL_SHA is None:
+        r = requests.get(url, headers=h, params={"ref": "dados"}, timeout=30)
+        _CEL_SHA = r.json().get("sha") if r.ok else ""
+    body = {"message": "células " + str(obj["t"]), "branch": "dados",
+            "content": base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()}
+    if _CEL_SHA:
+        body["sha"] = _CEL_SHA
+    r = requests.put(url, headers=h, json=body, timeout=30)
+    if r.status_code == 409 or r.status_code == 422:   # sha velho: pega de novo e tenta 1 vez
+        g = requests.get(url, headers=h, params={"ref": "dados"}, timeout=30)
+        body["sha"] = g.json().get("sha") if g.ok else None
+        r = requests.put(url, headers=h, json=body, timeout=30)
+    r.raise_for_status()
+    _CEL_SHA = r.json()["content"]["sha"]
+    print("  células publicadas no GitHub")   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
 T2_VER = "t2b"
 T2_ZMIN, T2_ZMAX = 2, 6
 T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
