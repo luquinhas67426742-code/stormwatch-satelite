@@ -47,9 +47,32 @@ def idx(lat, lon):
     j = np.floor((np.asarray(lon) - W_) / RES).astype(int)
     return i, j
 
-def cells(tk):
+T_CORE = 211.0                   # -62 °C: núcleos dentro de sistemas grandes
+BIG_PX = 1500                    # > ~6000 km²: separa em núcleos
+
+def label_cells(tk):
+    """Células: áreas < -52 °C; as muito grandes (sistemas) são separadas pelos núcleos < -62 °C."""
     sm = ndi.uniform_filter(tk, 3)
     lab, n = ndi.label(sm < T_CELL)
+    if n == 0:
+        return lab, 0
+    sizes = ndi.sum(np.ones_like(tk), lab, index=np.arange(1, n + 1))
+    big = np.isin(lab, np.where(sizes > BIG_PX)[0] + 1)
+    if big.any():
+        core, nc = ndi.label((sm < T_CORE) & big)
+        if nc:
+            cs = ndi.sum(np.ones_like(tk), core, index=np.arange(1, nc + 1))
+            core[np.isin(core, np.where(cs < 25)[0] + 1)] = 0
+            # cada núcleo cresce um pouco (até ~10 km) dentro do sistema
+            dist, (ii, jj) = ndi.distance_transform_edt(core == 0, return_indices=True)
+            grown = np.where((dist <= 5) & big, core[ii, jj], 0)
+            lab = np.where(big, 0, lab)
+            lab = np.where(grown > 0, grown + n, lab)
+            n = n + nc
+    return lab, n
+
+def cells(tk):
+    lab, n = label_cells(tk)
     if n == 0:
         return lab, []
     sizes = ndi.sum(np.ones_like(tk), lab, index=np.arange(1, n + 1))
@@ -88,7 +111,7 @@ def match(now, prev, dt_min):
         for q in prev:
             pla, plo = to_latlon(q["ci"], q["cj"])
             dy, dx = km(la - pla, lo - plo, la); d = math.hypot(dx, dy)
-            if d < 40 and (best is None or d < best[0]):
+            if d < 16 and (best is None or d < best[0]):
                 best = (d, dx, dy)
         c["v"] = None
         if best and best[0] < 120 * dt_min / 60 + 5:
@@ -111,7 +134,7 @@ def flashes_in(lab, k, pts):
     return int((lab[i[ok], j[ok]] == k).sum())
 
 def polygon(c, la, lo):
-    r = math.sqrt(c["px"] * (RES * KM_LAT) ** 2 / math.pi)     # raio da célula em km
+    r = min(40.0, math.sqrt(c["px"] * (RES * KM_LAT) ** 2 / math.pi))     # raio da célula em km (no máximo 40)
     v = c.get("v") or c.get("vn")
     def pt(e, n):
         return [round(la + n / KM_LAT, 3), round(lo + e / (KM_LAT * math.cos(math.radians(la))), 3)]
@@ -137,12 +160,14 @@ def analyse(tk, prev_tk, dt_min, f10, f30):
         n10 = flashes_in(lab, c["k"], f10); n20 = flashes_in(lab, c["k"], f30)
         prev10 = n20 / 2.0
         jump = n10 >= 10 and n10 >= 2 * max(prev10, 3)
-        ot = c["ot"][0] if c["ot"] else None
-        hail = bool(ot) and c["tmin"] < 200 and n10 >= 20
+        la0, _ = to_latlon(c["ci"], c["cj"])
+        trop = la0 > -15            # nos trópicos os topos são sempre mais frios: exige mais
+        ot = c["ot"][0] if c["ot"] and c["ot"][0][2] > (9 if trop else 6) else None
+        hail = bool(ot) and la0 < -12 and c["tmin"] < 205 and n10 >= 20
         lvl = 0
-        if c["tmin"] < 213 and n10 >= 5: lvl = 1
-        if ot or n10 >= 30 or c["tmin"] < 203: lvl = max(lvl, 2) if (n10 >= 3 or ot) else lvl
-        if (ot and jump) or hail or (jump and n10 >= 40): lvl = 3
+        if c["tmin"] < (208 if trop else 213) and n10 >= (15 if trop else 5): lvl = 1
+        if (ot and n10 >= 5) or n10 >= (80 if trop else 30): lvl = 2
+        if (ot and jump) or hail or (jump and n10 >= (80 if trop else 40)): lvl = 3
         if lvl == 0:
             continue
         la, lo = to_latlon(c["ci"], c["cj"])
