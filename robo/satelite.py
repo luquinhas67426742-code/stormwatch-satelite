@@ -331,7 +331,7 @@ def geos_xy(lat, lon, p):
 
 class Grid:
     """Pedaço recortado de um canal do GOES + amostrador bicúbico."""
-    def __init__(self, f, p, w, e, s, n, pad=1.0, step=1, smooth=0.0, fill=0.0):
+    def __init__(self, f, p, w, e, s, n, pad=1.0, step=1, smooth=0.0, fill=0.0, var="CMI"):
         xs = f["x"]; ys = f["y"]
         sfx = float(np.ravel(xs.attrs["scale_factor"])[0]); ofx = float(np.ravel(xs.attrs["add_offset"])[0])
         sfy = float(np.ravel(ys.attrs["scale_factor"])[0]); ofy = float(np.ravel(ys.attrs["add_offset"])[0])
@@ -342,7 +342,7 @@ class Grid:
         c0 = max(0, int(np.nanmin(c)) - 8); c1 = min(nx, int(np.nanmax(c)) + 9)
         r0 = max(0, int(np.nanmin(r)) - 8); r1 = min(ny, int(np.nanmax(r)) + 9)
         t = time.time()
-        data = scaled(f["CMI"], (slice(r0, r1), slice(c0, c1)))
+        data = scaled(f[var], (slice(r0, r1), slice(c0, c1)))
         if step > 1:   # média em blocos (reduz o visível de 500 m para a imagem base)
             h, w_ = (data.shape[0] // step) * step, (data.shape[1] // step) * step
             data = np.nanmean(data[:h, :w_].reshape(h // step, step, w_ // step, step), axis=(1, 3))
