@@ -1085,6 +1085,11 @@ def main_t2():
     for i, (key, stamp, ms, when) in enumerate(todo):
         st = scan_start(key)
         k18 = g18_by_start.get(st) or next((v for s_, v in g18_by_start.items() if s_[:11] == st[:11]), None)
+        if i == 0 and ms >= newest_have and CEL_ON and not (CEL and CEL["t"] >= ms):
+            try:
+                cel_update(key, ms)   # V3.58: antes do T2, pra funcionar mesmo se o KV estiver sem gravação
+            except Exception as e:
+                print("  células falharam:", e)
         try:
             out, data = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0 and when.minute % 30 < 10))   # V3.53: bruto só de 30 em 30 min (economiza gravações)
             if when.minute < 10:
@@ -1092,11 +1097,6 @@ def main_t2():
                     long_add(stamp, ms, data)
                 except Exception as e:
                     print("  período longo falhou:", e)
-            if i == 0 and ms >= newest_have and CEL_ON:
-                try:
-                    cel_update(key, ms)
-                except Exception as e:
-                    print("  células falharam:", e)
         except Exception as e:
             print("  falhou:", e); continue
         frames.append({"stamp": stamp, "time": ms, "t2": T2_VER, "raw": bool(out.get("raw"))})
