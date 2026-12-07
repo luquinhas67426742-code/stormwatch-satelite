@@ -274,14 +274,24 @@ def kv_get_json(key):
     r.raise_for_status()
     return r.json()
 
+KV_FULL_DAY = None   # V3.53: dia (UTC) em que o limite grátis de gravações acabou: para de tentar até virar o dia
+
 def kv_put(key, data, content_type, ttl=None):
+    global KV_FULL_DAY
+    today = dt.datetime.utcnow().strftime("%Y%m%d")
+    if KV_FULL_DAY == today:
+        raise RuntimeError("limite diário de gravações do KV acabou (volta às 00:00 UTC)")
     params = {"expiration_ttl": ttl} if ttl else None
     for k in range(3):
         r = requests.put(kv_url(key), headers={**kv_headers(), "Content-Type": content_type},
                          params=params, data=data, timeout=180)
         if r.ok:
             return
-        print("KV respondeu", r.status_code, r.text[:200]); time.sleep(3 * (k + 1))
+        print("KV respondeu", r.status_code, r.text[:200])
+        if r.status_code == 429 and "10048" in r.text:
+            KV_FULL_DAY = today
+            raise RuntimeError("limite diário de gravações do KV acabou (volta às 00:00 UTC)")
+        time.sleep(3 * (k + 1))
     r.raise_for_status()
 
 # ---------------------------------------------------------------- leitura GOES
@@ -740,7 +750,7 @@ T2L_HOURS = int(os.environ.get("SAT_T2_LONG_H", "100"))
 T2L_ZMAX = 5
 T2L_TTL = (T2L_HOURS + 2) * 3600
 LONG = None
-RAW_TTL = 50 * 60                       # o dado bruto (vista 3D) só dos quadros mais novos
+RAW_TTL = 70 * 60                       # o dado bruto (vista 3D) só dos quadros mais novos
 T2_MOS_W, T2_MOS_H = 8192, 12288         # mosaico z6 alinhado aos quadradinhos z2 (0..1 x 0..2): cobre -180..0 / 85..-85
 T2_Z6_SOUTH_OF = float(os.environ.get("SAT_T2_Z6_N", "50"))   # z6 só ao sul dessa latitude (economia de espaço)
 DECODE_K = np.where(np.arange(256) == 0, np.nan, raw_decode_k(np.arange(256))).astype(np.float32)
@@ -846,7 +856,7 @@ def long_add(stamp, ms, data):
 
 def long_prune():
     global LONG
-    lim = (time.time() - T2L_HOURS * 3600 - 600) * 1000
+    lim = (time.time() - T2L_HOURS * 3600 - 3600) * 1000   # V3.53: margem de 1 h (antes o mais velho era apagado e refeito sem parar)
     LONG = sorted({f["stamp"]: f for f in LONG if f["time"] >= lim}.values(), key=lambda f: f["time"])
 
 def t2_lut_b64():
@@ -940,7 +950,7 @@ def long_backfill(ir_keys_all=None, max_new=4):
     """Enche o período longo (1 quadro por hora até T2L_HOURS) com quadros antigos do S3 (só z2–z5)."""
     have = {f["stamp"][:10] for f in LONG}
     now = dt.datetime.utcnow(); done = 0
-    for back in range(1, T2L_HOURS + 1):
+    for back in range(1, T2L_HOURS):   # V3.53: só até 99 h atrás, longe do corte do long_prune
         t = now - dt.timedelta(hours=back)
         if t.strftime("%Y%m%d%H") in have:
             continue
@@ -1008,7 +1018,7 @@ def main_t2():
         st = scan_start(key)
         k18 = g18_by_start.get(st) or next((v for s_, v in g18_by_start.items() if s_[:11] == st[:11]), None)
         try:
-            out, data = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0))
+            out, data = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0 and when.minute % 30 < 10))   # V3.53: bruto só de 30 em 30 min (economiza gravações)
             if when.minute < 10:
                 try:
                     long_add(stamp, ms, data)
@@ -1032,7 +1042,7 @@ def main_t2():
 GLM_PRODUCT = "GLM-L2-LCFA"
 GLM_W, GLM_E, GLM_S, GLM_N = -135.0, -25.0, -57.0, 56.0   # V14: raios também nos EUA, América Central e sul do Canadá
 GLM_WINDOW = 60 * 60            # segundos de passado (V12: 1 hora, a aba Raios tem 15/30/60 min)
-GLM_EVERY = 8 * 60              # de quanto em quanto tempo grava no KV (cada gravação conta no limite)
+GLM_EVERY = 10 * 60              # de quanto em quanto tempo grava no KV (cada gravação conta no limite)
 _glm_cache = {}                 # arquivo -> lista de (lat, lon, ms)
 
 def glm_time(key):
