@@ -1,0 +1,32 @@
+name: Células de tempestade - teste (sem gravar)
+on:
+  workflow_dispatch:
+    inputs:
+      horas:
+        description: "Horários UTC (AAAA-MM-DDTHH:MM, separados por vírgula)"
+        default: "2026-12-06T21:00,2026-12-07T02:00"
+permissions:
+  contents: write
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: robo/requirements.txt
+      - run: pip install -r robo/requirements.txt
+      - run: python robo/celulas.py
+        env:
+          CEL_TEST_T: ${{ inputs.horas }}
+          PYTHONUNBUFFERED: "1"
+      - name: Salva as imagens
+        run: |
+          git config user.name "stormwatch-robo"; git config user.email "robo@users.noreply.github.com"
+          git checkout -B amostra-cel
+          git add -f testes/cel_*
+          git commit -m "Teste das células" || exit 0
+          git push -f origin amostra-cel
