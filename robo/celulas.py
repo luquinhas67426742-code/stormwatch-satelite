@@ -163,7 +163,7 @@ def analyse(tk, prev_tk, dt_min, f10, f30):
         la0, _ = to_latlon(c["ci"], c["cj"])
         trop = la0 > -15            # nos trópicos os topos são sempre mais frios: exige mais
         ot = c["ot"][0] if c["ot"] and c["ot"][0][2] > (9 if trop else 6) else None
-        hail = bool(ot) and la0 < -12 and c["tmin"] < 205 and n10 >= 20
+        hail = bool(ot) and ot[2] > 8 and la0 < -12 and c["tmin"] < 200 and n10 >= 40
         lvl = 0
         if c["tmin"] < (208 if trop else 213) and n10 >= (15 if trop else 5): lvl = 1
         if (ot and n10 >= 5) or n10 >= (80 if trop else 30): lvl = 2
