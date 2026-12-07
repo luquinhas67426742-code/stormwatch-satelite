@@ -734,6 +734,12 @@ T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
 T2_HOURS = 24
 T2_TTL = (T2_HOURS + 2) * 3600
 T2_MAX_FRAMES = T2_HOURS * 6 + 1
+# V3.48: período longo (até 100 h): 1 quadro por hora, z2–z5, guardado à parte (t2-<quadro>-t2bl.pack)
+T2L_VER = "t2bl"
+T2L_HOURS = int(os.environ.get("SAT_T2_LONG_H", "100"))
+T2L_ZMAX = 5
+T2L_TTL = (T2L_HOURS + 2) * 3600
+LONG = None
 RAW_TTL = 50 * 60                       # o dado bruto (vista 3D) só dos quadros mais novos
 T2_MOS_W, T2_MOS_H = 8192, 12288         # mosaico z6 alinhado aos quadradinhos z2 (0..1 x 0..2): cobre -180..0 / 85..-85
 T2_Z6_SOUTH_OF = float(os.environ.get("SAT_T2_Z6_N", "50"))   # z6 só ao sul dessa latitude (economia de espaço)
@@ -780,7 +786,7 @@ def t2_tile_bytes(a):
         Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4)
     return b.getvalue()
 
-def make_t2(p, ir_base, west, ak):
+def make_t2(p, ir_base, west, ak, zmax=None):
     """Pacote T2: [SWT2][tamanho do cabeçalho][cabeçalho JSON {"t":{"z/x/y":[início,tamanho]}}][quadradinhos WebP].
     V3.26: cada zoom é desenhado direto do GOES (pixel mais perto), sem tirar média — nuvem nítida e cor certa."""
     t = time.time()
@@ -790,7 +796,7 @@ def make_t2(p, ir_base, west, ak):
         N = 256 * 2 ** T2_ZMAX
         y_cut = int((1 - merc_y(T2_Z6_SOUTH_OF) / math.pi) / 2 * N) // 256
     sizes = {}
-    for z in range(T2_ZMAX, T2_ZMIN - 1, -1):
+    for z in range(zmax or T2_ZMAX, T2_ZMIN - 1, -1):
         sh = T2_ZMAX - z
         cur = np.zeros((T2_MOS_H >> sh, T2_MOS_W >> sh), np.uint8)
         def put(box, k):
@@ -818,17 +824,36 @@ def make_t2(p, ir_base, west, ak):
                 tiles[f"{z}/{tx}/{ty}"] = [off, len(b)]; blobs.append(b); off += len(b)
                 sizes[z] = sizes.get(z, 0) + len(b)
         del cur
-    head = json.dumps({"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "t": tiles}, separators=(",", ":")).encode()
+    head = json.dumps({"v": T2_VER, "zmin": T2_ZMIN, "zmax": zmax or T2_ZMAX, "t": tiles}, separators=(",", ":")).encode()
     data = b"SWT2" + len(head).to_bytes(4, "little") + head + b"".join(blobs)
     print(f"  T2: {len(tiles)} quadradinhos, {len(data)/1e6:.2f} MB (" + ", ".join(f"z{z} {s/1e6:.2f}" for z, s in sorted(sizes.items())) +
           f"), total {time.time()-t:.1f}s")
     return data
 
+def pack_upto(data, zmax):
+    """Mesmo pacote, só com os zooms até zmax (para o período longo)."""
+    hn = int.from_bytes(data[4:8], "little"); head = json.loads(data[8:8 + hn]); base = 8 + hn
+    tiles, blobs, off = {}, [], 0
+    for k, (o, n) in head["t"].items():
+        if int(k.split("/")[0]) <= zmax:
+            blobs.append(data[base + o:base + o + n]); tiles[k] = [off, n]; off += n
+    h = json.dumps({"v": T2L_VER, "zmin": T2_ZMIN, "zmax": zmax, "t": tiles}, separators=(",", ":")).encode()
+    return b"SWT2" + len(h).to_bytes(4, "little") + h + b"".join(blobs)
+
+def long_add(stamp, ms, data):
+    kv_put(f"t2-{stamp}-{T2L_VER}.pack", pack_upto(data, T2L_ZMAX), "application/octet-stream", T2L_TTL)
+    LONG.append({"stamp": stamp, "time": ms})
+
+def long_prune():
+    global LONG
+    lim = (time.time() - T2L_HOURS * 3600 - 600) * 1000
+    LONG = sorted({f["stamp"]: f for f in LONG if f["time"] >= lim}.values(), key=lambda f: f["time"])
+
 def t2_lut_b64():
     import base64
     return base64.b64encode(raw_lut()).decode()
 
-def process_t2(ir_key, stamp, when, ir18_key=None, with_raw=False, dry=False):
+def process_t2(ir_key, stamp, when, ir18_key=None, with_raw=False, dry=False, zmax=None):
     print("Processando", stamp, "+ GOES-18" if ir18_key else "", "+ bruto" if with_raw else "")
     west = None; ak = None
     if ir18_key:
@@ -855,9 +880,11 @@ def process_t2(ir_key, stamp, when, ir18_key=None, with_raw=False, dry=False):
         except Exception as e:
             print("  dado bruto falhou:", e)
     fi.close()
-    data = make_t2(p, ir_base, west, ak)
+    data = make_t2(p, ir_base, west, ak, zmax)
     if len(data) > 24.5e6:
         raise RuntimeError("Pacote T2 grande demais para o KV.")
+    if zmax:
+        return out, data
     if not dry:
         kv_put(f"t2-{stamp}-{T2_VER}.pack", data, "application/octet-stream", T2_TTL)
     return out, data
@@ -872,7 +899,8 @@ def save_index_t2(frames):
             if fr.get("raw") and fr["time"] < rlim:
                 fr["raw"] = False
     index = {"updated": int(time.time() * 1000), "band": "C13", "ver": VERSION, "satellite": "GOES-19",
-             "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS, "fmt": T2_FMT},
+             "t2": {"v": T2_VER, "zmin": T2_ZMIN, "zmax": T2_ZMAX, "lut": t2_lut_b64(), "hours": T2_HOURS, "fmt": T2_FMT,
+                    "long": {"v": T2L_VER, "zmax": T2L_ZMAX, "hours": T2L_HOURS, "frames": LONG or []}},
              "raw": {"enc": 1, "cut": RAW_W, "bounds": [SOUTH, RAW_W, NORTH, EAST]},
              "frames": frames}
     if COR_ON:
@@ -908,17 +936,55 @@ def t2_test():
         big = np.vstack([np.hstack([tile(6, x, y) for x in (21, 22, 23)]) for y in (36, 37, 38)])
         Image.fromarray(lut[big]).save(f"testes/t2_{fmt}{q}_z6_rs.png")
 
+def long_backfill(ir_keys_all=None, max_new=4):
+    """Enche o período longo (1 quadro por hora até T2L_HOURS) com quadros antigos do S3 (só z2–z5)."""
+    have = {f["stamp"][:10] for f in LONG}
+    now = dt.datetime.utcnow(); done = 0
+    for back in range(1, T2L_HOURS + 1):
+        t = now - dt.timedelta(hours=back)
+        if t.strftime("%Y%m%d%H") in have:
+            continue
+        try:
+            ks = [k for k in list_keys_hour(IR_BAND, t) if stamp_of(k)[2].minute < 10]
+            if not ks:
+                continue
+            k = ks[-1]; stamp, ms, when = stamp_of(k)
+            k18 = next((v for v in list_keys_hour(IR_BAND, t, "G18") if scan_start(v)[:11] == scan_start(k)[:11]), None)
+            _, data = process_t2(k, stamp, when, k18, zmax=T2L_ZMAX)
+            long_add(stamp, ms, data); done += 1
+            print(f"  período longo: {stamp} pronto ({len(LONG)} quadros)")
+        except Exception as e:
+            print("  período longo falhou:", e)
+        if done >= max_new:
+            break
+    long_prune()
+    return done
+
+def list_keys_hour(band, t, sat="G19"):
+    bucket = BUCKET18 if sat == "G18" else BUCKET
+    prefix = f"{PRODUCT}/{t:%Y}/{t.timetuple().tm_yday:03d}/{t:%H}/OR_{PRODUCT}-M6{band}_{sat}"
+    r = requests.get(bucket, params={"list-type": "2", "prefix": prefix}, timeout=30)
+    r.raise_for_status()
+    return sorted(set(re.findall(r"<Key>([^<]+\.nc)</Key>", r.text)))
+
 def main_t2():
     ir_keys = list_keys(IR_BAND, hours=T2_HOURS + 1)
     if not ir_keys:
         raise SystemExit("Nenhum arquivo GOES-19 encontrado.")
     newest = stamp_of(ir_keys[0])[1]
     ir_keys = [k for k in ir_keys if stamp_of(k)[1] >= newest - T2_HOURS * 3600 * 1000][:T2_MAX_FRAMES]
+    global LONG
     index = kv_get_json("index.json") or {}
     frames = [fr for fr in index.get("frames", []) if fr.get("t2") == T2_VER] if (index.get("t2") or {}).get("v") == T2_VER else []
+    if LONG is None:
+        lg = ((index.get("t2") or {}).get("long") or {})
+        LONG = list(lg.get("frames", [])) if lg.get("v") == T2L_VER else []
+    long_prune()
     have = {fr["stamp"] for fr in frames}
     todo = [(k, *stamp_of(k)) for k in ir_keys if stamp_of(k)[0] not in have]
     if not todo:
+        if long_backfill(ir_keys_all=None):
+            frames = save_index_t2(frames); return MAX_PER_RUN
         if COR_ON:
             try:
                 import cor
@@ -942,7 +1008,12 @@ def main_t2():
         st = scan_start(key)
         k18 = g18_by_start.get(st) or next((v for s_, v in g18_by_start.items() if s_[:11] == st[:11]), None)
         try:
-            out, _ = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0))
+            out, data = process_t2(key, stamp, when, k18, with_raw=(ms >= newest_have and i == 0))
+            if when.minute < 10:
+                try:
+                    long_add(stamp, ms, data)
+                except Exception as e:
+                    print("  período longo falhou:", e)
         except Exception as e:
             print("  falhou:", e); continue
         frames.append({"stamp": stamp, "time": ms, "t2": T2_VER, "raw": bool(out.get("raw"))})
