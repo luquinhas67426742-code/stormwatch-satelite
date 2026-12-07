@@ -760,6 +760,17 @@ def cel_update(key, ms):
     f10 = a[(a[:, 2] >= ms - 5 * 60000) & (a[:, 2] < ms + 5 * 60000)][:, :2] if len(a) else a[:, :2]
     f30 = a[(a[:, 2] >= ms - 25 * 60000) & (a[:, 2] < ms - 5 * 60000)][:, :2] if len(a) else a[:, :2]
     res = C.analyse(tk, prev, dtm, f10, f30)[:120]
+    # V3.55: rastro — liga cada célula com a mais perto do quadro anterior (até 6 posições = ~1 h)
+    if CEL and 5 * 60000 <= ms - CEL["t"] <= 25 * 60000:
+        for c in res:
+            best = None
+            for q in CEL["c"]:
+                dy = (c["c"][0] - q["c"][0]) * 111.2; dx = (c["c"][1] - q["c"][1]) * 111.2 * math.cos(math.radians(c["c"][0]))
+                d = math.hypot(dx, dy)
+                if d < 30 and (best is None or d < best[0]):
+                    best = (d, q)
+            if best:
+                c["tr"] = (best[1].get("tr", []) + [best[1]["c"]])[-6:]
     _CEL_PREV = (ms, tk)
     CEL = {"v": C.CEL_VER, "t": ms, "lead": C.LEAD_MIN, "glm": int(len(f10)), "c": res}
     print(f"  células: {len(res)} (raios {len(f10)}/{len(f30)}) em {time.time()-t:.0f}s")   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
