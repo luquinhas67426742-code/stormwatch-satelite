@@ -27,7 +27,7 @@ import numpy as np, requests
 sys.path.insert(0, os.path.dirname(__file__))
 from ecmwf import kv_put, kv_get_json, kv_delete, get, HOSTS, file_path  # noqa: E402
 
-VERSION = 6
+VERSION = 7   # V3.73: mesoanálise (helicidade, STP, SCP, LCL, lapse rate, jato de 850)
 NORTH, SOUTH, WEST, EAST = 72.0, -60.0, -170.0, -15.0
 TTL = 40 * 3600
 CHUNK = 20 * 1024 * 1024
@@ -52,6 +52,16 @@ ENC = {
     "tcc":   {"kind": "lin", "lo": 0.0, "step": 1.0},
     "cl":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens baixas (%)
     "cv":    {"kind": "lin", "lo": 0.0, "step": 1.0},   # nuvens "de verdade" (%): cirrus fino pesa pouco
+    # V3.73: mesoanálise (só ECMWF 0,25°, até 144 h). Helicidade já com o sinal do hemisfério
+    # corrigido: positivo = giro que favorece supercélula (no Sul o valor "cru" é negativo).
+    "srh1":  {"kind": "lin", "lo": -200.0, "step": 4.0},   # m2/s2
+    "srh3":  {"kind": "lin", "lo": -200.0, "step": 4.0},
+    "shr1":  {"kind": "lin", "lo": 0.0, "step": 0.5},      # cisalhamento 0-1 km (nós)
+    "stp":   {"kind": "lin", "lo": 0.0, "step": 0.05},     # Significant Tornado Parameter (camada fixa)
+    "scp":   {"kind": "lin", "lo": 0.0, "step": 0.1},      # Supercell Composite Parameter
+    "lcl":   {"kind": "lin", "lo": 0.0, "step": 16.0},     # altura da base da nuvem (m)
+    "lr75":  {"kind": "lin", "lo": 3.0, "step": 0.03},     # gradiente térmico 700-500 hPa (°C/km)
+    "jet":   {"kind": "lin", "lo": 0.0, "step": 0.5},      # vento em 850 hPa (nós): jato de baixos níveis
 }
 # série por ponto (Home): blocos de 20x20 pontos da grade 0,25° com todas as horas
 TILE = 20
@@ -154,7 +164,75 @@ def finish(raw, pr, cpr=None):
         out["lt"], out["sv"] = storm_fields(out["cape"], cpr, out["shear"], land)
     else:
         out["lt"] = out["sv"] = None
+    try:
+        out.update(meso_fields(raw, out["cape"]))
+    except Exception as e:
+        print("   mesoanálise falhou:", e)
     return out
+
+ML = (925, 850, 700, 500)
+
+def meso_fields(raw, cape):
+    """V3.73: parâmetros de tempestade severa (igual ao Skew-T do site, mas na grade inteira).
+    Perfil: vento 10 m + 925/850/700/500 hPa. Movimento da tempestade por Bunkers (no Sul, o que
+    desvia pra esquerda). Helicidade 0-1 e 0-3 km relativa à tempestade."""
+    need = ["10u", "10v", "2t", "2d", "msl", "sp"] + [f"{k}{p}" for p in ML for k in ("u", "v", "gh")] + ["t700", "t500"]
+    if any(raw.get(k) is None for k in need):
+        return {}
+    u10, v10, T2, D2 = raw["10u"], raw["10v"], raw["2t"], raw["2d"]
+    ny, nx = u10.shape
+    lat = (NORTH - (NORTH - SOUTH) * np.arange(ny) / max(1, ny - 1))[:, None] * np.ones((1, nx))
+    sg = np.where(lat < 0, -1.0, 1.0)
+    with np.errstate(all="ignore"):
+        elev = np.clip(29.27 * T2 * np.log(raw["msl"] / raw["sp"]), -50, 6000)
+        H, U, V = [np.full_like(u10, 10.0)], [u10], [v10]
+        for p in ML:
+            h = raw[f"gh{p}"] - elev
+            h = np.where(h > 30, h, np.nan)          # nível embaixo do chão
+            H.append(h); U.append(raw[f"u{p}"]); V.append(raw[f"v{p}"])
+
+        def wind_at(ht):
+            if ht <= 10:
+                return u10, v10
+            ru, rv = np.full_like(u10, np.nan), np.full_like(u10, np.nan)
+            lh, lu, lv = H[0].copy(), U[0].copy(), V[0].copy()
+            for k in range(1, len(H)):
+                h, u, v = H[k], U[k], V[k]
+                ok = np.isfinite(h)
+                m = ok & np.isnan(ru) & (ht >= lh) & (ht <= h)
+                f = (ht - lh) / np.where(h - lh == 0, 1, h - lh)
+                ru = np.where(m, lu + f * (u - lu), ru); rv = np.where(m, lv + f * (v - lv), rv)
+                lh = np.where(ok, h, lh); lu = np.where(ok, u, lu); lv = np.where(ok, v, lv)
+            ru = np.where(np.isnan(ru), lu, ru); rv = np.where(np.isnan(rv), lv, rv)   # acima do topo: usa o último
+            return ru, rv
+
+        W = {h: wind_at(h) for h in sorted(set(list(range(0, 3001, 250)) + list(range(0, 6001, 500)) + [5500, 6000]))}
+        mu = np.mean([W[h][0] for h in range(0, 6001, 500)], axis=0); mv = np.mean([W[h][1] for h in range(0, 6001, 500)], axis=0)
+        lou = (W[0][0] + W[250][0] + W[500][0]) / 3; lov = (W[0][1] + W[250][1] + W[500][1]) / 3
+        hiu = (W[5500][0] + W[6000][0]) / 2; hiv = (W[5500][1] + W[6000][1]) / 2
+        su, sv = hiu - lou, hiv - lov; sm = np.hypot(su, sv); sm = np.where(sm < 1e-3, 1e-3, sm)
+        D = 7.5 * sg
+        cu, cv = mu + D * sv / sm, mv - D * su / sm
+
+        def srh(top):
+            s = np.zeros_like(u10)
+            for h in range(0, top, 250):
+                au, av = W[h]; bu, bv = W[h + 250]
+                s += (bu - cu) * (av - cv) - (au - cu) * (bv - cv)
+            return s * sg
+
+        srh1, srh3 = srh(1000), srh(3000)
+        shr1 = np.hypot(W[1000][0] - u10, W[1000][1] - v10)
+        shr6 = np.hypot(W[6000][0] - u10, W[6000][1] - v10)
+        lcl = np.clip(125.0 * (T2 - np.minimum(D2, T2)), 0, 4000)
+        lr75 = (raw["t700"] - raw["t500"]) / ((raw["gh500"] - raw["gh700"]) / 1000.0)
+        c = np.clip(np.nan_to_num(cape, nan=np.nan) if cape is not None else np.full_like(u10, np.nan), 0, None)
+        stp = c / 1500 * np.clip((2000 - lcl) / 1000, 0, 1) * (srh1 / 150) * np.where(shr6 < 12.5, 0, np.minimum(1.5, shr6 / 20))
+        scp = c / 1000 * (srh3 / 50) * np.where(shr6 < 10, 0, np.minimum(1, shr6 / 20))
+        jet = np.hypot(raw["u850"], raw["v850"]) * 1.944
+        jet = np.where(np.isfinite(H[2]), jet, np.nan)
+    return {"srh1": srh1, "srh3": srh3, "shr1": shr1 * 1.944, "stp": np.clip(stp, 0, None), "scp": np.clip(scp, 0, None),
+            "lcl": lcl, "lr75": np.where(np.isfinite(H[3]), lr75, np.nan), "jet": jet}
 
 # ---------------------------------------------------------------- leitura GRIB2 (eccodes)
 NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prmsl": "msl",
@@ -162,7 +240,7 @@ NAMES = {"2t": "2t", "2d": "2d", "10u": "10u", "10v": "10v", "msl": "msl", "prms
          "10fg": "gust", "fg10": "gust", "i10fg": "gust", "gust": "gust", "fg310": "gust", "10fg3": "gust", "10fg6": "gust", "fg3": "gust",
          "cp": "cp", "cprat": "cprat", "lsm": "lsm", "lsm_gfs": "lsm", "land": "lsm",
          "mx2t3": "tmax", "mx2t6": "tmax", "tmax": "tmax", "mn2t3": "tmin", "mn2t6": "tmin", "tmin": "tmin",
-         "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw", "2r": "rh2"}
+         "sp": "sp", "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw", "2r": "rh2"}
 
 def crop_grib(blob, factor=1, tag="m"):
     """Lê o GRIB2 e devolve {nome: matriz norte->sul, oeste->leste} recortada nas Américas."""
@@ -190,9 +268,9 @@ def crop_grib(blob, factor=1, tag="m"):
             finally:
                 ec.codes_release(gid)
             if tol == "isobaricInhPa":
-                if int(lev) != 500 or short not in ("u", "v"):
+                if int(lev) not in (925, 850, 700, 500) or short not in ("u", "v", "gh", "t"):
                     continue
-                name = short + "500"
+                name = short + str(int(lev))
             else:
                 name = NAMES.get(short)
                 if name is None:
@@ -234,7 +312,7 @@ def fetch_ranges(url, ranges):
 
 # ---------------------------------------------------------------- ECMWF
 GUSTS = ("10fg", "fg310", "10fg3", "10fg6", "fg10", "i10fg", "fg3")
-EC_SFC = {"2t", "2d", "10u", "10v", "msl", "tp", "cp", "lsm", "mucape", "cape", "mx2t3", "mn2t3", "tcc", "lcc", "mcc", "hcc", "tciw", *GUSTS}
+EC_SFC = {"2t", "2d", "10u", "10v", "msl", "sp", "tp", "cp", "lsm", "mucape", "cape", "mx2t3", "mn2t3", "tcc", "lcc", "mcc", "hcc", "tciw", *GUSTS}
 
 def ec_index(host, run, step):
     r = get(f"{host}/{file_path(run, step)}.index")
@@ -267,7 +345,9 @@ def ec_step(host, run, step, factor, seen):
     for e in idx:
         p, lt = e.get("param"), e.get("levtype")
         ok = (lt == "sfc" and p in EC_SFC and p not in skip_gust and not (p == "cape" and have_cape)) or \
-             (lt == "pl" and p in ("u", "v") and str(e.get("levelist")) == "500")
+             (lt == "pl" and p in ("u", "v") and str(e.get("levelist")) == "500") or \
+             (factor == 1 and lt == "pl" and ((p in ("u", "v", "gh") and str(e.get("levelist")) in ("925", "850", "700", "500")) or
+                                              (p == "t" and str(e.get("levelist")) in ("700", "500"))))
         if ok:
             parts.append((e["_offset"], e["_offset"] + e["_length"] - 1))
     if not parts:
