@@ -104,7 +104,7 @@ def category(T, H, W, Tor, sh, sw, st):
 def wrf_signal(windows):
     """Chance de tempestade de cada dia pelo WRF do SMN (4 km), levada pra grade de 0,25°."""
     idx = kv_get_json("wrf-sam-index.json")
-    if not idx or not {"cape", "pr"} <= set(idx.get("vars", [])):
+    if not idx or "pr" not in idx.get("vars", []):
         print("   WRF índice:", None if not idx else (idx.get("stamp"), idx.get("vars")))
         return None
     g = idx["tiers"][0]
@@ -118,10 +118,13 @@ def wrf_signal(windows):
             out.append(None); continue
         keep = np.ones(shape)
         for s in steps:
-            c = field(idx, s, "cape", shape); pr = field(idx, s, "pr", shape)
-            if c is None or pr is None:
+            pr = field(idx, s, "pr", shape)
+            if pr is None:
                 continue
-            p = np.clip(np.nan_to_num(pr) / 4, 0, 1) * np.clip(np.nan_to_num(c) / 800, 0, 1) * 0.5
+            c = field(idx, s, "cape", shape) if "cape" in s["b"] else None
+            # sem CAPE no WRF: chuva forte (>= ~4 mm/h) já indica convecção; o CAPE do ECMWF entra depois no "T"
+            cf = np.clip(np.nan_to_num(c) / 800, 0, 1) if c is not None else 1.0
+            p = np.clip((np.nan_to_num(pr) - 1) / 6, 0, 1) * cf * 0.5
             keep *= 1 - p
         out.append(1 - keep)
     return {"grid": g, "days": out, "run": idx.get("run")}
