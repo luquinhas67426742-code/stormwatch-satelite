@@ -66,15 +66,16 @@ def hazards(f):
     srh1 = np.nan_to_num(f["srh1"])
     lcl = np.nan_to_num(f["lcl"], nan=2000.0)
     stp = np.nan_to_num(f["stp"])
-    hail = np.clip((wms - 400) / 1600, 0, 1) * (0.55 + 0.25 * np.clip((lr - 6.5) / 1.5, 0, 1))
+    # V1.1: escala ajustada comparando com o outlook do rawinsonde.com (Taszarek, calibrado com relatos)
+    hail = np.clip((wms - 500) / 1800, 0, 1) * (0.28 + 0.14 * np.clip((lr - 6.5) / 1.5, 0, 1))
     hail *= np.clip((c - 300) / 700, 0, 1)
-    wind = (np.clip((wms - 300) / 1700, 0, 1) * 0.45
-            + 0.18 * np.clip((jet - 30) / 30, 0, 1) * np.clip(c / 1000, 0, 1)
-            + 0.15 * np.clip((gust - 70) / 50, 0, 1))
-    wind = np.clip(wind, 0, 0.75)
-    tor = (0.40 * np.clip(stp / 3, 0, 1)
-           + 0.12 * np.clip((srh1 - 100) / 200, 0, 1) * np.clip((1500 - lcl) / 1000, 0, 1) * np.clip(c / 1000, 0, 1))
-    tor = np.clip(tor, 0, 0.5)
+    wind = (np.clip((wms - 400) / 1800, 0, 1) * 0.30
+            + 0.12 * np.clip((jet - 30) / 30, 0, 1) * np.clip(c / 1000, 0, 1)
+            + 0.10 * np.clip((gust - 70) / 50, 0, 1))
+    wind = np.clip(wind, 0, 0.6)
+    tor = (0.16 * np.clip(stp / 4, 0, 1)
+           + 0.05 * np.clip((srh1 - 100) / 200, 0, 1) * np.clip((1500 - lcl) / 1000, 0, 1) * np.clip(c / 1000, 0, 1))
+    tor = np.clip(tor, 0, 0.3)
     sig_h = (wms > 1500) & (lr > 7.0) & (c > 2000)
     sig_w = (wms > 1800) | ((jet > 50) & (c > 1000))
     sig_t = (stp > 3) & (srh1 > 200) & (lcl < 1000)
@@ -104,6 +105,7 @@ def wrf_signal(windows):
     """Chance de tempestade de cada dia pelo WRF do SMN (4 km), levada pra grade de 0,25°."""
     idx = kv_get_json("wrf-sam-index.json")
     if not idx or not {"cape", "pr"} <= set(idx.get("vars", [])):
+        print("   WRF índice:", None if not idx else (idx.get("stamp"), idx.get("vars")))
         return None
     g = idx["tiers"][0]
     shape = (g["ny"], g["nx"])
@@ -111,7 +113,8 @@ def wrf_signal(windows):
     for a, b in windows:
         a_ms, b_ms = a.timestamp() * 1000, b.timestamp() * 1000
         steps = [s for s in idx["steps"] if a_ms < s["t"] <= b_ms]
-        if len(steps) < 12:
+        print(f"   WRF {a:%d/%m}: {len(steps)} horas")
+        if len(steps) < 6:
             out.append(None); continue
         keep = np.ones(shape)
         for s in steps:
@@ -203,6 +206,13 @@ def main():
         counts = {n: int((cat >= k).sum()) for k, n in enumerate(["", "TSTM", "MRGL", "SLGT", "ENH", "MDT", "HIGH"]) if k}
         print(f"  dia {di+1} {a:%d/%m} · {len(steps)} horas ECMWF · WRF {'sim' if wd is not None else 'não'} · pontos {counts}"
               f" · máx granizo {H.max():.2f} vento {W.max():.2f} tornado {TO.max():.2f}")
+        for nm, X in (("granizo", H), ("vento", W), ("tornado", TO), ("raio", T)):
+            k = int(np.argmax(X)); yy, xx = divmod(k, shape[1])
+            print(f"      {nm} máx em {g['north']-yy*g['res']:.1f},{g['west']+xx*g['res']:.1f}")
+        for kc, nm in ((3, "SLGT"), (4, "ENH"), (5, "MDT")):
+            ys, xs = np.where(cat >= kc)
+            if len(ys):
+                print(f"      {nm}: lat {g['north']-ys.max()*g['res']:.0f}..{g['north']-ys.min()*g['res']:.0f} lon {g['west']+xs.min()*g['res']:.0f}..{g['west']+xs.max()*g['res']:.0f}")
         days.append({"start": int(a_ms), "end": int(b_ms), "wrf": wd is not None, "hours": len(steps),
                      "cat": pack(cat), "t": pack(pct(T)), "hail": pack(pct(H)), "wind": pack(pct(W)), "tor": pack(pct(TO)), "sig": pack(sig)})
     out = {"version": VERSION, "made": int(time.time() * 1000), "run": idx.get("run"), "stamp": idx.get("stamp"),
