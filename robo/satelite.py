@@ -813,7 +813,7 @@ def cel_publish(obj):
     print("  células publicadas no GitHub")   # V3.47: cor natural (robo/cor.py), feita antes de cada rodada do T2
 T2_VER = "t2b"
 T2_ZMIN, T2_ZMAX = 2, 6
-T2_Q = int(os.environ.get("SAT_T2_Q", "75"))
+T2_Q = int(os.environ.get("SAT_T2_Q", "88"))   # V3.75: 75 deixava cortes e "manchas" de compressão nas nuvens
 T2_HOURS = 24
 T2_TTL = (T2_HOURS + 2) * 3600
 T2_MAX_FRAMES = T2_HOURS * 6 + 1
@@ -864,7 +864,7 @@ T2_FMT = os.environ.get("SAT_T2_FMT", "avif")
 def t2_tile_bytes(a):
     b = io.BytesIO()
     if T2_FMT == "avif":
-        Image.fromarray(a, "L").save(b, "AVIF", quality=T2_Q, speed=int(os.environ.get("SAT_T2_SPEED", "7")))
+        Image.fromarray(a, "L").save(b, "AVIF", quality=T2_Q, speed=int(os.environ.get("SAT_T2_SPEED", "5")))
     else:
         Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4)
     return b.getvalue()
