@@ -6,6 +6,7 @@ Cada "domínio" é uma caixa no mapa com um modelo regional de alta resolução,
   conus · HRRR da NOAA, 3 km (núcleo WRF-ARW) · EUA                 domínio público dos EUA
   ak    · HRRR Alasca da NOAA, 3 km                                  domínio público dos EUA
   can   · HRDPS do Canadá (ECCC), 2,5 km  (parecido com WRF)       Licença de Governo Aberto do Canadá
+  cpt   · WRF do CPTEC/INPE, 7 km (América do Sul inteira)          dados públicos do INPE
 O modelo vem na grade dele (Lambert, estereográfica, polo girado...). Aqui ele é passado para uma
 grade lat/lon normal (vizinho mais próximo) e gravado no mesmo formato do mapa do tempo (wx2):
 1 byte por ponto, campos comprimidos e juntados em pacotes no Cloudflare KV.
@@ -350,6 +351,84 @@ def run_hrdps(dom, box, res, label):
             yield fh, (out, lats, lons)
     return run, gen()
 
+
+# ---------------------------------------------------------------- WRF do CPTEC/INPE (América do Sul, 7 km, GRIB2 com inventário)
+CPT = "https://dataserver.cptec.inpe.br/dataserver_modelos/wrf/ams_07km/brutos"
+CPT_FIELDS = {("TMP", "2 m above ground"): "t", ("DPT", "2 m above ground"): "td",
+              ("UGRD", "10 m above ground"): "u", ("VGRD", "10 m above ground"): "v",
+              ("GUST", "surface"): "gust", ("PRMSL", "mean sea level"): "p", ("CAPE", "surface"): "cape",
+              ("APCP", "surface"): "acc", ("LCDC", "low cloud layer"): "lcc", ("MCDC", "middle cloud layer"): "mcc",
+              ("HCDC", "high cloud layer"): "hcc", ("TCDC", "entire atmosphere (considered as a single layer)"): "tcc"}
+CPT_LAST = 120
+
+def cpt_url(run, fh, ext="grib2"):
+    v = run + dt.timedelta(hours=fh)
+    return f"{CPT}/{run:%Y/%m/%d/%H}/WRF_cpt_07KM_{run:%Y%m%d%H}_{v:%Y%m%d%H}.{ext}"
+
+def cpt_latest():
+    today = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    for k in range(0, 3):
+        run = today - dt.timedelta(days=k)
+        if get(cpt_url(run, CPT_LAST, "inv"), tries=1) is not None:
+            return run
+        print("  CPTEC", run.strftime("%Y-%m-%d %Hz"), "ainda sem a hora", CPT_LAST)
+    return None
+
+def cpt_step(run, fh):
+    r = get(cpt_url(run, fh, "inv"))
+    if r is None:
+        return None
+    lines = [l.split(":") for l in r.text.splitlines() if l.count(":") >= 6]
+    parts, got, seq = [], set(), []
+    for k, l in enumerate(lines):
+        name = CPT_FIELDS.get((l[3], l[4]))
+        if name is None or name in got:
+            continue
+        a = int(l[1]); b = int(lines[k + 1][1]) - 1 if k + 1 < len(lines) else a + 30_000_000
+        parts.append((a, b)); got.add(name); seq.append((a, name))
+    if not parts:
+        return None
+    blob = bytearray()
+    for a, b in ranges_of(parts):
+        rr = get(cpt_url(run, fh), headers={"Range": f"bytes={a}-{b}"})
+        if rr is None:
+            return None
+        blob += rr.content
+    names = iter([n for _, n in sorted(seq)])
+    def want(*key):
+        return next(names, None)
+    f, lats, lons, rot = read_grib(bytes(blob), want, "cpt")
+    if not f:
+        return None
+    return f, lats, lons
+
+def run_cptec(dom, box, res, label):
+    run = cpt_latest()
+    if run is None:
+        raise SystemExit("WRF CPTEC sem rodada completa agora.")
+    hours = list(range(0, 25)) + list(range(27, 73, 3)) + list(range(78, CPT_LAST + 1, 6))
+    def gen():
+        prev_acc, prev_h = None, None
+        for fh in hours:
+            got = cpt_step(run, fh)
+            if got is None:
+                print("   hora", fh, "faltou"); prev_acc = None; continue
+            f, lats, lons = got
+            acc = f.get("acc"); pr = None
+            if fh == 0:
+                pr = np.zeros_like(lats, dtype=np.float64); acc = acc if acc is not None else pr
+            elif acc is not None and prev_acc is not None:
+                pr = np.clip((acc - prev_acc) / (fh - prev_h), 0, None)
+            if acc is not None:
+                prev_acc, prev_h = acc, fh
+            k = lambda n: None if f.get(n) is None else f[n] - 273.15
+            out = {"t": k("t"), "td": k("td"), "u": f.get("u"), "v": f.get("v"),
+                   "gust": None if f.get("gust") is None else f["gust"] * 3.6,
+                   "p": None if f.get("p") is None else f["p"] / 100, "cape": f.get("cape"), "pr": pr, "tcc": f.get("tcc")}
+            out["cl"], out["cv"] = cloud_fields(f)
+            yield fh, (out, lats, lons)
+    return run, gen()
+
 # ---------------------------------------------------------------- domínios
 DOMAINS = {
     "sam":   {"label": "WRF SMN Argentina · 4 km", "model": "WRF-ARW (SMN Argentina)", "box": (-12.0, -56.0, -82.0, -36.0), "res": 0.05,
@@ -360,6 +439,8 @@ DOMAINS = {
               "credit": "NOAA HRRR (domínio público dos EUA)", "run": lambda d, b, r, l: run_hrrr(d, "alaska", b, r, l)},
     "can":   {"label": "HRDPS · Canadá · 2,5 km", "model": "HRDPS (ECCC, Canadá)", "box": (72.0, 38.0, -150.0, -48.0), "res": 0.06,
               "credit": "Environnement et Changement climatique Canada (HRDPS), Licença de Governo Aberto – Canadá", "run": run_hrdps},
+    "cpt":   {"label": "WRF CPTEC/INPE · 7 km", "model": "WRF-ARW (CPTEC/INPE)", "box": (12.0, -56.0, -90.0, -30.0), "res": 0.07,
+              "credit": "WRF do CPTEC/INPE (dados públicos do INPE)", "run": run_cptec},
 }
 
 def main():

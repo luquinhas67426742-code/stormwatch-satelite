@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       dominio:
-        description: "Só um domínio (sam, conus, ak, can) ou vazio pra todos"
+        description: "Só um domínio (sam, conus, ak, can, cpt) ou vazio pra todos"
         type: string
         default: ""
       forcar:
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dom: [sam, conus, ak, can]
+        dom: [sam, conus, ak, can, cpt]
     steps:
       - uses: actions/checkout@v5
         if: ${{ !inputs.dominio || inputs.dominio == matrix.dom }}
