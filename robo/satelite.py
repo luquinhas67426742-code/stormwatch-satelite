@@ -861,9 +861,37 @@ def t2_down(codes):
     return raw_encode(m)
 
 T2_FMT = os.environ.get("SAT_T2_FMT", "avif")
+# V3.81: codificação "fine" = 0,5 °C por degrau também na nuvem baixa/mar (antes 1 °C acima de -13 °C: textura sumia)
+T2_ENC = os.environ.get("SAT_T2_ENC", "old")
+FINE_A, FINE_B, FINE_C = 175.0, 215.0, 319.5     # 175-215 K a 1 K (códigos 1-40), 215-319,5 K a 0,5 K (41-250)
+def fine_encode(tk):
+    tk = np.asarray(tk, np.float64); ok = np.isfinite(tk); q = np.zeros(tk.shape, np.uint8)
+    t = np.where(ok, tk, 250.0)
+    lo = np.clip(np.round(t - FINE_A) + 1, 1, 40)
+    hi = np.clip(np.round((t - FINE_B) / 0.5) + 41, 41, 250)
+    q[ok] = np.where(t[ok] < FINE_B, lo[ok], hi[ok]).astype(np.uint8)
+    return q
+def fine_decode_k(code):
+    code = np.asarray(code, np.float64)
+    return np.where(code <= 40, FINE_A + (code - 1), FINE_B + (np.minimum(code, 250) - 41) * 0.5)
+def t2_encode(tk):
+    return fine_encode(tk) if T2_ENC == "fine" else raw_encode(tk)
+def t2_decode_table():
+    c = np.arange(256)
+    return np.where(c == 0, np.nan, fine_decode_k(c) if T2_ENC == "fine" else raw_decode_k(c)).astype(np.float32)
+def t2_lut_bytes():
+    if T2_ENC != "fine":
+        return raw_lut()
+    tc = fine_decode_k(np.arange(256)) - 273.15
+    rgb = ir_colors(tc).astype(np.uint8); rgb[0] = 0
+    return rgb.tobytes()
 def t2_tile_bytes(a):
     b = io.BytesIO()
-    if T2_FMT == "avif":
+    if T2_FMT == "png":
+        Image.fromarray(a, "L").save(b, "PNG", compress_level=9)
+    elif T2_FMT == "webpll":
+        Image.fromarray(a, "L").save(b, "WEBP", lossless=True, quality=100, method=int(os.environ.get("SAT_T2_WM", "4")))
+    elif T2_FMT == "avif":
         Image.fromarray(a, "L").save(b, "AVIF", quality=T2_Q, speed=int(os.environ.get("SAT_T2_SPEED", "5")))
     else:
         Image.fromarray(a, "L").save(b, "WEBP", quality=T2_Q, method=4)
@@ -884,7 +912,7 @@ def make_t2(p, ir_base, west, ak, zmax=None):
         cur = np.zeros((T2_MOS_H >> sh, T2_MOS_W >> sh), np.uint8)
         def put(box, k):
             x0, y0, x1, y1 = box
-            q = raw_encode(k)
+            q = t2_encode(k)
             sub = cur[y0:y1, x0:x1]
             np.copyto(sub, q, where=(sub == 0) & (q > 0))
         box = pixel_box(z, WEST, EAST, SOUTH, NORTH)
@@ -934,7 +962,7 @@ def long_prune():
 
 def t2_lut_b64():
     import base64
-    return base64.b64encode(raw_lut()).decode()
+    return base64.b64encode(t2_lut_bytes()).decode()
 
 def process_t2(ir_key, stamp, when, ir18_key=None, with_raw=False, dry=False, zmax=None):
     print("Processando", stamp, "+ GOES-18" if ir18_key else "", "+ bruto" if with_raw else "")
@@ -1001,14 +1029,15 @@ def save_index_t2(frames):
 
 def t2_test():
     """Teste sem gravar no KV: tamanhos e imagens de exemplo em testes/."""
-    global T2_Q, T2_FMT
+    global T2_Q, T2_FMT, T2_ENC
     k = list_keys(IR_BAND, hours=2)[0]; stamp, ms, when = stamp_of(k)
     k18 = next((v for v in list_keys(IR_BAND, hours=2, sat="G18") if scan_start(v)[:11] == scan_start(k)[:11]), None)
     os.makedirs("testes", exist_ok=True)
-    lut = np.frombuffer(raw_lut(), np.uint8).reshape(256, 3)
-    for fmt, q in [x.split(":") for x in os.environ.get("SAT_T2_TRY", "webp:88").split(",")]:
+    for spec in os.environ.get("SAT_T2_TRY", "webp:88").split(","):
+        parts = spec.split(":"); fmt, q = parts[0], parts[1]; T2_ENC = parts[2] if len(parts) > 2 else "old"
         T2_FMT, T2_Q = fmt, int(q)
-        print("== formato", fmt, "qualidade", q)
+        lut = np.frombuffer(t2_lut_bytes(), np.uint8).reshape(256, 3)
+        print("== formato", fmt, "qualidade", q, "codificação", T2_ENC)
         try:
             _, data = process_t2(k, stamp, when, k18, dry=True)
         except Exception as e:
@@ -1019,7 +1048,7 @@ def t2_test():
             if not o: return np.zeros((256, 256), np.uint8)
             return np.array(Image.open(io.BytesIO(data[base + o[0]:base + o[0] + o[1]])).convert("L"))
         big = np.vstack([np.hstack([tile(6, x, y) for x in (21, 22, 23)]) for y in (36, 37, 38)])
-        Image.fromarray(lut[big]).save(f"testes/t2_{fmt}{q}_z6_rs.png")
+        Image.fromarray(lut[big]).save(f"testes/t2_{fmt}{q}{T2_ENC}_z6_rs.png")
 
 def long_backfill(ir_keys_all=None, max_new=4):
     """Enche o período longo (1 quadro por hora até T2L_HOURS) com quadros antigos do S3 (só z2–z5)."""
