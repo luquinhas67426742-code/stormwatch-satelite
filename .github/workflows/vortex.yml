@@ -1,0 +1,42 @@
+name: Prev Vortex (chuva mais provável)
+on:
+  schedule:
+    - cron: "27 1,4,7,10,13,16,19,22 * * *"
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ["robo/vortex.py", ".github/workflows/vortex.yml"]
+permissions:
+  contents: write
+concurrency:
+  group: vortex
+  cancel-in-progress: false
+jobs:
+  juntar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y libeccodes-dev
+      - run: pip install numpy requests eccodes scipy h5py pillow
+      - name: Junta os modelos
+        id: junta
+        run: |
+          set -o pipefail
+          mkdir -p saida && python -u robo/vortex.py saida 2>&1 | tee saida/log.txt
+      # Mapa pronto: branch vortex. Se falhar, guarda so o log em vortex-log e o mapa anterior fica.
+      - if: always()
+        run: |
+          cd saida
+          RAMO=${{ steps.junta.outcome == 'success' && 'vortex' || 'vortex-log' }}
+          [ "$RAMO" = vortex-log ] && find . -type f ! -name log.txt -delete
+          git init -q -b "$RAMO"
+          git config user.name "stormwatch-robo"
+          git config user.email "robo@users.noreply.github.com"
+          git add -A && git commit -qm "Prev Vortex"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RAMO"
+        env:
+          GH_TOKEN: ${{ github.token }}
