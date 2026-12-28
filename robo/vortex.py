@@ -200,6 +200,14 @@ def m_smn():
     return run, acc
 
 
+def espia(*urls):
+    """Mostra no log o que existe numa pasta, para achar endereços que mudaram."""
+    import re
+    for u in urls:
+        r = get(u, tries=1)
+        print("  pasta", u, "->", "nada" if r is None else re.findall(r'href="([^"?]+)"', r.text)[:12])
+
+
 def borda(ok, larg=12):
     """Peso que some suavemente perto do limite do modelo, para não aparecer degrau no mapa."""
     if ok.all():
@@ -243,6 +251,10 @@ def main(pasta):
     ini = AGORA.replace(minute=0, second=0, microsecond=0, hour=AGORA.hour // PASSO * PASSO)
     tempos = [ini + dt.timedelta(hours=PASSO * k) for k in range(JANELAS + 1)]
     dados, info = {}, {}
+    d = AGORA - dt.timedelta(hours=14); d = d.replace(hour=d.hour // 12 * 12)
+    D = "https://opendata.dwd.de/weather/nwp/"
+    espia(D, D + "icon/", D + "icon/grib/", D + "icon/grib/00/", D + "icon/grib/00/tot_prec/", D + "v1/", D + "v1/m/", D + "v1/m/icon/", D + "v1/m/icon/p/", D + "v1/m/icon/p/TOT_PREC/", D + "v1/m/icon/p/TOT_PREC/r/",
+          f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/0p1/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/0p1/oper/")
     for m, fn in (("gfs", m_gfs), ("ecmwf", m_ecmwf), ("icon", m_icon), ("cpt", m_cpt), ("smn", m_smn)):
         t0 = time.time()
         try:
