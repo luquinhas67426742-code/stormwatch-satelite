@@ -21,7 +21,7 @@ FONTES = {
 # Mesmas três cores do INMET
 NIVEL = {"Minor": 1, "Moderate": 1, "Severe": 2, "Extreme": 3}
 NOME = {1: "Perigo Potencial", 2: "Perigo", 3: "Grande Perigo"}
-MAX_ITENS, MAX_BYTES = 150, 5_000_000
+MAX_ITENS, MAX_BYTES = 600, 5_000_000
 BRT = timezone(timedelta(hours=-3))
 
 
