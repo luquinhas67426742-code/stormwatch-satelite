@@ -205,7 +205,7 @@ def espia(*urls):
     import re
     for u in urls:
         r = get(u, tries=1)
-        print("  pasta", u, "->", "nada" if r is None else re.findall(r'href="([^"?]+)"', r.text)[:12])
+        print("  pasta", u, "->", "nada" if r is None else (lambda h: (len(h), h[:5], h[-5:]))([x for x in re.findall(r'href="([^"?#]+)"', r.text) if not re.search("css|favicon|logout|github", x)]))
 
 
 def borda(ok, larg=12):
@@ -252,9 +252,10 @@ def main(pasta):
     tempos = [ini + dt.timedelta(hours=PASSO * k) for k in range(JANELAS + 1)]
     dados, info = {}, {}
     d = AGORA - dt.timedelta(hours=14); d = d.replace(hour=d.hour // 12 * 12)
-    D = "https://opendata.dwd.de/weather/nwp/"
-    espia(D, D + "icon/", D + "icon/grib/", D + "icon/grib/00/", D + "icon/grib/00/tot_prec/", D + "v1/", D + "v1/m/", D + "v1/m/icon/", D + "v1/m/icon/p/", D + "v1/m/icon/p/TOT_PREC/", D + "v1/m/icon/p/TOT_PREC/r/",
-          f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/0p1/", f"{HOSTS[0]}/{d:%Y%m%d}/{d:%H}z/ifs/0p1/oper/")
+    D = "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/"; i = f"{d:%Y-%m-%dT%H}%3A00/"
+    espia(D + "TOT_PREC/r/" + i, D + "TOT_PREC/r/" + i + "s/", D + "CLAT/", D + "CLAT/r/", D + "CLAT/r/" + i, D + "CLAT/r/" + i + "s/", D + "HSURF/", D,
+          "https://opendata.dwd.de/weather/lib/", "https://opendata.dwd.de/weather/lib/cdo/",
+          *[f"{h}/{d:%Y%m%d}/{d:%H}z/{x}" for h in HOSTS[:1] for x in ("", "ifs/", "ifs/0p1/", "ifs/0p10/", "ifs/0p1/oper/")])
     for m, fn in (("gfs", m_gfs), ("ecmwf", m_ecmwf), ("icon", m_icon), ("cpt", m_cpt), ("smn", m_smn)):
         t0 = time.time()
         try:
