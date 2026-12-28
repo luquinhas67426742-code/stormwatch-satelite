@@ -6,7 +6,7 @@ Junta modelos públicos numa grade de 0,1 grau:
   ecmwf · IFS do ECMWF, 0,1 grau (15 dias)          icon · ICON do DWD, 13 km (até 180 h)
   aifs  · IA do ECMWF, 0,25 grau (15 dias)          gfs  · GFS da NOAA, 0,25 grau (15 dias)
 Horários: de 3 em 3 h até 3 dias, de 6 em 6 h até 10 dias, de 12 em 12 h até o fim.
-Campos: chuva, chance e confiança; temperatura, umidade e nuvens; vento, rajada e direção; pressão e CAPE.
+Campos: chuva, chance e confiança; temperatura, umidade e nuvens (total, baixas, médias, altas); vento, rajada e direção; pressão e CAPE.
 Chuva = probability-matched mean; o resto = média com pesos (mais resolução = mais peso).
 Os pesos ainda são iniciais. Não foram calibrados com observação.
 
@@ -23,6 +23,7 @@ from scipy.spatial import cKDTree
 sys.path.insert(0, os.path.dirname(__file__))
 from wrf_regional import CPT_FIELDS, cpt_latest, cpt_url, get, read_grib, smn_latest, smn_url  # noqa: E402
 from ecmwf import HOSTS  # noqa: E402
+from wx_americas import cloud_fields  # noqa: E402
 
 N, S_, W, E, RES = 13.0, -57.0, -83.0, -33.0, 0.1
 LAT = N - RES * np.arange(int(round((N - S_) / RES)) + 1)
@@ -30,7 +31,7 @@ LON = W + RES * np.arange(int(round((E - W) / RES)) + 1)
 NY, NX, ALT = len(LAT), len(LON), 861
 PESO = {"smn": 1.0, "cpt": 0.75, "ecmwf": 0.9, "icon": 0.7, "aifs": 0.5, "gfs": 0.45}
 NOME = {"smn": "WRF SMN 4 km", "cpt": "WRF CPTEC 7 km", "ecmwf": "ECMWF 10 km", "icon": "ICON 13 km", "aifs": "AIFS (IA) 25 km", "gfs": "GFS 25 km"}
-CAMPOS = ("chuva", "t", "ur", "nuv", "u", "v", "raj", "p", "cape")   # p = pressão - 1000
+CAMPOS = ("chuva", "t", "ur", "nuv", "nb", "nm", "na", "u", "v", "raj", "p", "cape")   # p = pressão - 1000
 UTC = dt.timezone.utc
 AGORA = dt.datetime.fromisoformat(os.environ["VORTEX_AGORA"]) if os.environ.get("VORTEX_AGORA") else dt.datetime.now(UTC)
 os.environ["VORTEX_AGORA"] = AGORA.isoformat()
@@ -57,6 +58,16 @@ def baixa_msgs(url, faixas):
         return i[0], None if r is None else r.content
     with ThreadPoolExecutor(5) as ex:
         return {k: v for k, v in ex.map(um, faixas.items()) if v}
+
+
+def nuvens(o):
+    """nuv = céu coberto "de verdade" (cirrus fininho pesa pouco); nb, nm, na = baixas, médias e altas."""
+    c = {k: o.pop(k) for k in ("tcc", "lcc", "mcc", "hcc", "tciw") if k in o}
+    nb, nuv = cloud_fields(c)
+    if nuv is None:
+        return
+    pc = lambda a: np.clip(a * 100 if np.nanmax(a) <= 1.01 else a, 0, 100)
+    o["nuv"], o["nb"], o["nm"], o["na"] = nuv, nb, pc(c["mcc"]), pc(c["hcc"])
 
 
 def ur_de(t, td):
@@ -121,7 +132,7 @@ def m_gfs():
     if run is None:
         return None
     Q = {("TMP", "2 m above ground"): "t", ("RH", "2 m above ground"): "ur", ("UGRD", "10 m above ground"): "u", ("VGRD", "10 m above ground"): "v",
-         ("GUST", "surface"): "raj", ("PRMSL", "mean sea level"): "p", ("TCDC", "entire atmosphere"): "nuv", ("CAPE", "surface"): "cape"}
+         ("GUST", "surface"): "raj", ("PRMSL", "mean sea level"): "p", ("TCDC", "entire atmosphere"): "tcc", ("LCDC", "low cloud layer"): "lcc", ("MCDC", "middle cloud layer"): "mcc", ("HCDC", "high cloud layer"): "hcc", ("CAPE", "surface"): "cape"}
 
     def campos(f):
         L = [l.split(":") for l in get(url(run, f) + ".idx").text.splitlines()]
@@ -141,7 +152,7 @@ def m_gfs():
 
 
 def ecmwf_like(url, run, ult, grade):
-    ALIAS = {"2t": "t", "2d": "td", "10u": "u", "10v": "v", "msl": "p", "tcc": "nuv", "mucape": "cape", "cape": "cape", "tp": "acc",
+    ALIAS = {"2t": "t", "2d": "td", "10u": "u", "10v": "v", "msl": "p", "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "tciw": "tciw", "mucape": "cape", "cape": "cape", "tp": "acc",
              "10fg": "raj", "10fg3": "raj", "10fg6": "raj", "max_10fg3": "raj", "max_10fg6": "raj", "i10fg": "raj"}
     visto = []
 
@@ -160,8 +171,6 @@ def ecmwf_like(url, run, ult, grade):
         if "td" in o:
             o["ur"] = ur_de(o["t"], o.pop("td") - 273.15)
         o["p"] = o["p"] / 100 - 1000
-        if "nuv" in o and np.nanmax(o["nuv"]) <= 1.01:
-            o["nuv"] = o["nuv"] * 100
         for k in ("u", "v", "raj"):
             if k in o:
                 o[k] = o[k] * 3.6
@@ -227,7 +236,7 @@ def m_icon():
     if np.abs(la).max() < 2:
         la, lo = np.degrees(la), np.degrees(lo)
     P = Pontos(la, lo, 0.3)
-    V = {"TOT_PREC": "acc", "T_2M": "t", "TD_2M": "td", "U_10M": "u", "V_10M": "v", "VMAX_10M": "raj", "PMSL": "p", "CLCT": "nuv", "CAPE_ML": "cape"}
+    V = {"TOT_PREC": "acc", "T_2M": "t", "TD_2M": "td", "U_10M": "u", "V_10M": "v", "VMAX_10M": "raj", "PMSL": "p", "CLCT": "tcc", "CLCL": "lcc", "CLCM": "mcc", "CLCH": "hcc", "CAPE_ML": "cape"}
 
     def campos(f):
         def um(v):
@@ -255,7 +264,7 @@ def m_cpt():
     if run is None:
         return None
     P = []
-    Q = {"acc": "acc", "t": "t", "td": "td", "u": "u", "v": "v", "gust": "raj", "p": "p", "tcc": "nuv", "cape": "cape"}
+    Q = {"acc": "acc", "t": "t", "td": "td", "u": "u", "v": "v", "gust": "raj", "p": "p", "tcc": "tcc", "lcc": "lcc", "mcc": "mcc", "hcc": "hcc", "cape": "cape"}
 
     def campos(f):
         L = [l.split(":") for l in get(cpt_url(run, f, "inv")).text.splitlines() if l.count(":") >= 6]
@@ -357,6 +366,7 @@ def trabalha(m):
                 o = campos(h)
             except Exception as e:
                 print(f"   {m} hora {h}: {type(e).__name__} {e}", flush=True); ant = None; continue
+            nuvens(o)
             acc = o.pop("acc", None)
             if acc is not None and ant is not None:
                 o["chuva"] = np.clip(acc - ant, 0, 600); chuva.append(round(float(np.nanmean(o["chuva"])), 2))
@@ -399,11 +409,11 @@ def devolve_intensidade(media, membros, pesos, lado=120):
 
 
 
-FAIXA = {"t": (-45, 55), "ur": (0, 100), "nuv": (0, 100), "u": (-250, 250), "v": (-250, 250), "raj": (0, 300), "p": (-90, 80), "cape": (0, 9000)}
+FAIXA = {"t": (-45, 55), "ur": (0, 100), "nuv": (0, 100), "nb": (0, 100), "nm": (0, 100), "na": (0, 100), "u": (-250, 250), "v": (-250, 250), "raj": (0, 300), "p": (-90, 80), "cape": (0, 9000)}
 
 
 def mistura(k):
-    """Junta os modelos da janela k. Devolve os 4 quadros de 3 canais, ou None."""
+    """Junta os modelos da janela k. Devolve os 5 quadros de 3 canais, ou None."""
     A = {}
     for m in MODELOS:
         c = f"{TMP}/{m}-{k:03d}.npz"
@@ -448,6 +458,7 @@ def mistura(k):
         "a": (np.round(np.sqrt(chuva) * 10) * 2, np.round(chance * 20) * 5, conf),        # mm = (R/20)²
         "b": ((F["t"] + 50) * 2, np.round(F["ur"] / 2) * 2, np.round(F["nuv"] / 5) * 5),
         "c": (vento, raj, np.round(direc / 6) * 4),                                       # graus = B x 1,5
+        "e": tuple(np.round(F[c] / 5) * 5 for c in ("nb", "nm", "na")),                   # nuvens baixas, médias, altas
         "d": (p >> 8, p & 255, np.round(np.sqrt(np.clip(F["cape"], 0, None)) * 2)),       # CAPE = (B/2)²
     }, com, u8
 
@@ -483,7 +494,7 @@ def main(pasta):
         passo = 1 if k < cheio else 2
         n = min(8 if passo == 1 else 16, ult - k)
         col = 4; h, w = (ALT + passo - 1) // passo, (NX + passo - 1) // passo
-        for g in "abcd":
+        for g in "abcde":
             im = np.zeros((h * -(-n // col), w * col, 3), np.uint8)
             for i in range(n):
                 q = quadros[k + i][0][g][linha][::passo, ::passo]
@@ -492,7 +503,7 @@ def main(pasta):
             Image.fromarray(im).save(f"{pasta}/{g}{len(folhas)}.webp", lossless=True, quality=60, method=4)
         folhas.append({"ini": k, "n": n, "w": w, "h": h, "col": col}); k += n
     Z = lambda t: t.strftime("%Y-%m-%dT%H:00Z")
-    json.dump({"versao": 2, "gerado": AGORA.strftime("%Y-%m-%dT%H:%MZ"), "caixa": [N, S_, W, E], "modelos": info, "folhas": folhas,
+    json.dump({"versao": 3, "gerado": AGORA.strftime("%Y-%m-%dT%H:%MZ"), "caixa": [N, S_, W, E], "modelos": info, "folhas": folhas,
                "janelas": [{"de": Z(T[i]), "ate": Z(T[i + 1]), "modelos": quadros[i][1]} for i in range(ult)]},
               open(f"{pasta}/vortex.json", "w"), ensure_ascii=False)
     print(ult, "janelas até", Z(T[ult]), "folhas", len(folhas), "tamanho", sum(os.path.getsize(f"{pasta}/{f}") for f in os.listdir(pasta)) // 1024, "KB")
