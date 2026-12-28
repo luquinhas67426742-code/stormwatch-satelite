@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Robô de avisos da América do Sul (Prev Vortex).
 Lê os canais CAP oficiais, guarda só o que está valendo e grava avisos-as.json.
-Não precisa instalar nada: usa só o Python puro."""
+Precisa só do shapely (junta os municípios numa mancha só e recorta na costa)."""
 import json, math, sys, time
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import shapely
+from shapely.geometry import Polygon, shape
 
 FONTES = {
     "BRA": ("INMET", "https://apiprevmet3.inmet.gov.br/avisos/ativos"),
@@ -132,6 +136,26 @@ def aneis(area):
     return out
 
 
+PAISES = Path(__file__).resolve().parent.parent / "dados" / "paises-as.json"
+
+
+def limpa(geo, terra):
+    """Junta os pedaços, fecha frestas de até uns 10 km e recorta na costa."""
+    ps = [shapely.make_valid(Polygon(p[0])) for p in geo]
+    g = shapely.unary_union(ps).buffer(0.05).buffer(-0.05)
+    return shapely.make_valid(g.intersection(terra) if terra is not None else g)
+
+
+def coords(g):
+    out = []
+    for q in getattr(g, "geoms", [g]):
+        if q.geom_type == "Polygon" and q.area > 0.004:
+            q = q.simplify(0.02)
+            out.append([[[round(x, 3), round(y, 3)] for x, y in q.exterior.coords]]
+                       + [[[round(x, 3), round(y, 3)] for x, y in r.coords] for r in q.interiors if Polygon(r).area > 0.02])
+    return out
+
+
 def le_cap(dado, agora):
     r = ET.fromstring(dado)
     if tag(r) != "alert":
@@ -217,8 +241,19 @@ def pais(cod, agora):
                 g[1].add(area)
             g[2] += geo
     F = lambda d: d.astimezone(BRT).strftime("%Y-%m-%dT%H:%M")
-    av = [[v[0], NOME[k[1]], F(k[2]), F(k[3]), "; ".join(sorted(v[1]))[:240],
-           {"type": "MultiPolygon", "coordinates": v[2]}, cod] for k, v in juntos.items()]
+    mapa = json.loads(PAISES.read_text(encoding="utf-8"))
+    terra = shapely.make_valid(shape(mapa[cod])).buffer(0.03) if cod in mapa else None
+    formas = {k: limpa(v[2], terra) for k, v in juntos.items()}
+    av = []
+    for k, v in juntos.items():
+        g = formas[k]
+        # o nível mais grave do mesmo fenômeno fica por cima, sem sobrepor cores
+        for k2, g2 in formas.items():
+            if k2[0] == k[0] and k2[1] > k[1] and k2[2] <= k[2] and k2[3] >= k[3]:
+                g = g.difference(g2)
+        # coordenadas vazias = aviso só no mar: entra na lista, sem mancha
+        av.append([v[0], NOME[k[1]], F(k[2]), F(k[3]), "; ".join(sorted(v[1]))[:240],
+                   {"type": "MultiPolygon", "coordinates": coords(g)}, cod])
     av.sort(key=lambda a: (-[n for n, m in NOME.items() if m == a[1]][0], a[2]))
     ok = not us or falhas < len(us) / 2
     return cod, {"fonte": nome, "ok": ok, "lidos": len(us), "falhas": falhas, "avisos": len(av)}, av if ok else []

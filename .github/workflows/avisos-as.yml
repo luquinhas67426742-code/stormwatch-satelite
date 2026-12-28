@@ -5,7 +5,7 @@ on:
   workflow_dispatch: {}
   push:
     branches: [main]
-    paths: ["robo/avisos_as.py", ".github/workflows/avisos-as.yml"]
+    paths: ["robo/avisos_as.py", "dados/paises-as.json", ".github/workflows/avisos-as.yml"]
 permissions:
   contents: write
 concurrency:
@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      - run: pip install shapely
       - run: mkdir -p saida && python3 robo/avisos_as.py saida/avisos-as.json
       # Grava numa branch separada, sempre com um commit so, para nao encher o repositorio
       - run: |
