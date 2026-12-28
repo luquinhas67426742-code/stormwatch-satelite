@@ -4,7 +4,7 @@ Prev Vortex · mapa de chuva mais provável (América do Sul, próximas 48 h, de
 Junta modelos públicos numa grade de 0,1 grau:
   smn   · WRF do SMN Argentina, 4 km        cpt  · WRF do CPTEC/INPE, 7 km
   ecmwf · IFS do ECMWF, 0,1 ou 0,25 grau    icon · ICON do DWD, 13 km
-  gfs   · GFS da NOAA, 0,25 grau
+  gfs   · GFS da NOAA, 0,25 grau            aifs · IA do ECMWF, 0,25 grau
 Para cada ponto e janela de 3 h:
   chance    = média (com pesos) da fração de vizinhos até ~30 km com chuva >= 1 mm em cada modelo
   chuva     = padrão da média com pesos, com as intensidades reais dos modelos devolvidas
@@ -14,7 +14,7 @@ Os pesos ainda são iniciais (mais resolução = mais peso). Não foram calibrad
 
 Uso: python robo/vortex.py <pasta de saída>
 """
-import bz2, datetime as dt, io, json, os, sys, time, traceback
+import datetime as dt, io, json, os, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image
@@ -30,8 +30,8 @@ LAT = N - RES * np.arange(int(round((N - S_) / RES)) + 1)
 LON = W + RES * np.arange(int(round((E - W) / RES)) + 1)
 NY, NX = len(LAT), len(LON)
 PASSO, JANELAS = 3, 16
-PESO = {"smn": 1.0, "cpt": 0.75, "ecmwf": 0.9, "icon": 0.7, "gfs": 0.45}
-NOME = {"smn": "WRF SMN 4 km", "cpt": "WRF CPTEC 7 km", "ecmwf": "ECMWF IFS", "icon": "ICON 13 km", "gfs": "GFS 25 km"}
+PESO = {"smn": 1.0, "cpt": 0.75, "ecmwf": 0.9, "icon": 0.7, "aifs": 0.5, "gfs": 0.45}
+NOME = {"smn": "WRF SMN 4 km", "cpt": "WRF CPTEC 7 km", "ecmwf": "ECMWF 10 km", "icon": "ICON 13 km", "aifs": "AIFS (IA) 25 km", "gfs": "GFS 25 km"}
 UTC = dt.timezone.utc
 AGORA = dt.datetime.now(UTC)
 
@@ -104,7 +104,7 @@ def m_gfs():
 
 def m_ecmwf():
     def url(h, r, f, g):
-        return f"{h}/{r:%Y%m%d}/{r:%H}z/ifs/{g}/{'oper' if r.hour % 12 == 0 else 'scda'}/{r:%Y%m%d%H}0000-{f}h-{'oper' if r.hour % 12 == 0 else 'scda'}-fc"
+        return f"{h}/{r:%Y%m%d}/{r:%H}z/ifs/{g}/{'oper' if r.hour % 12 == 0 else 'scda'}/{r:%Y%m%d%H}0000-{f}h-{'oper' if r.hour % 12 == 0 else 'scda'}-fc{'-sfc' if g == '0p1' else ''}"
     base = AGORA.replace(minute=0, second=0, microsecond=0, hour=AGORA.hour // 6 * 6)
     for k in range(6):
         r = base - dt.timedelta(hours=6 * k)
@@ -125,9 +125,31 @@ def m_ecmwf():
     return None
 
 
+def m_aifs():
+    """Previsão por IA do ECMWF: sai de 6 em 6 h; as janelas de 3 h dividem o total ao meio."""
+    url = lambda h, r, f: f"{h}/{r:%Y%m%d}/{r:%H}z/aifs-single/0p25/oper/{r:%Y%m%d%H}0000-{f}h-oper-fc"
+    base = AGORA.replace(minute=0, second=0, microsecond=0, hour=AGORA.hour // 6 * 6)
+    r, h = next(((r, h) for r in (base - dt.timedelta(hours=6 * k) for k in range(6)) for h in HOSTS if get(url(h, r, 78) + ".index", tries=1)), (None, None))
+    if r is None:
+        return None
+    memo = {0: np.zeros((NY, NX))}
+
+    def acc(f):
+        if f % 6:
+            return (acc(f - 3) + acc(f + 3)) / 2
+        if f not in memo:
+            e = next(j for j in map(json.loads, get(url(h, r, f) + ".index").text.splitlines()) if j["param"] == "tp")
+            q = get(url(h, r, f) + ".grib2", headers={"Range": f"bytes={e['_offset']}-{e['_offset'] + e['_length'] - 1}"})
+            memo[f] = regular(*grib_regular(q.content))
+            if e.get("levtype") and np.nanmax(memo[f]) < 3:      # veio em metros
+                memo[f] = memo[f] * 1000
+        return memo[f]
+    return r, acc
+
+
 def m_icon():
-    B = "https://opendata.dwd.de/weather/nwp/icon/grib"
-    url = lambda r, f: f"{B}/{r:%H}/tot_prec/icon_global_icosahedral_single-level_{r:%Y%m%d%H}_{f:03d}_TOT_PREC.grib2.bz2"
+    B = "https://opendata.dwd.de/weather/nwp/v1/m/icon/p"
+    url = lambda r, f, v="TOT_PREC": f"{B}/{v}/r/{r:%Y-%m-%dT%H}%3A00/s/PT{f:03d}H00M.grib2"
     base = AGORA.replace(minute=0, second=0, microsecond=0, hour=AGORA.hour // 6 * 6)
     run = next((r for r in (base - dt.timedelta(hours=6 * k) for k in range(5)) if get(url(r, 72), tries=1)), None)
     if run is None:
@@ -135,12 +157,12 @@ def m_icon():
     import eccodes as ec
 
     def cru(u):
-        gid = ec.codes_new_from_message(bz2.decompress(get(u).content))
+        gid = ec.codes_new_from_message(get(u).content)
         try:
             return ec.codes_get_values(gid)
         finally:
             ec.codes_release(gid)
-    la, lo = (cru(f"{B}/{run:%H}/{v}/icon_global_icosahedral_time-invariant_{run:%Y%m%d%H}_{v.upper()}.grib2.bz2") for v in ("clat", "clon"))
+    la, lo = (cru(url(run, 0, v)) for v in ("CLAT", "CLON"))
     if np.abs(la).max() < 2:
         la, lo = np.degrees(la), np.degrees(lo)
     P = Pontos(la, lo, 0.3)
@@ -200,14 +222,6 @@ def m_smn():
     return run, acc
 
 
-def espia(*urls):
-    """Mostra no log o que existe numa pasta, para achar endereços que mudaram."""
-    import re
-    for u in urls:
-        r = get(u, tries=1)
-        print("  pasta", u, "->", "nada" if r is None else (lambda h: (len(h), h[:5], h[-5:]))([x for x in re.findall(r'href="([^"?#]+)"', r.text) if not re.search("css|favicon|logout|github", x)]))
-
-
 def borda(ok, larg=12):
     """Peso que some suavemente perto do limite do modelo, para não aparecer degrau no mapa."""
     if ok.all():
@@ -251,12 +265,7 @@ def main(pasta):
     ini = AGORA.replace(minute=0, second=0, microsecond=0, hour=AGORA.hour // PASSO * PASSO)
     tempos = [ini + dt.timedelta(hours=PASSO * k) for k in range(JANELAS + 1)]
     dados, info = {}, {}
-    d = AGORA - dt.timedelta(hours=14); d = d.replace(hour=d.hour // 12 * 12)
-    D = "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/"; i = f"{d:%Y-%m-%dT%H}%3A00/"
-    espia(D + "TOT_PREC/r/" + i, D + "TOT_PREC/r/" + i + "s/", D + "CLAT/", D + "CLAT/r/", D + "CLAT/r/" + i, D + "CLAT/r/" + i + "s/", D + "HSURF/", D,
-          "https://opendata.dwd.de/weather/lib/", "https://opendata.dwd.de/weather/lib/cdo/",
-          *[f"{h}/{d:%Y%m%d}/{d:%H}z/{x}" for h in HOSTS[:1] for x in ("", "ifs/", "ifs/0p1/", "ifs/0p10/", "ifs/0p1/oper/")])
-    for m, fn in (("gfs", m_gfs), ("ecmwf", m_ecmwf), ("icon", m_icon), ("cpt", m_cpt), ("smn", m_smn)):
+    for m, fn in (("gfs", m_gfs), ("ecmwf", m_ecmwf), ("aifs", m_aifs), ("icon", m_icon), ("cpt", m_cpt), ("smn", m_smn)):
         t0 = time.time()
         try:
             r = fn()
