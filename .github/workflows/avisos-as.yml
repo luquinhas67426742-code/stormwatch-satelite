@@ -1,0 +1,31 @@
+name: Avisos da América do Sul (Prev Vortex)
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ["robo/avisos_as.py", ".github/workflows/avisos-as.yml"]
+permissions:
+  contents: write
+concurrency:
+  group: avisos-as
+  cancel-in-progress: false
+jobs:
+  avisos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: mkdir -p saida && python3 robo/avisos_as.py saida/avisos-as.json
+      # Grava numa branch separada, sempre com um commit so, para nao encher o repositorio
+      - run: |
+          cd saida
+          git init -q -b avisos
+          git config user.name "stormwatch-robo"
+          git config user.email "robo@users.noreply.github.com"
+          git add avisos-as.json
+          git commit -qm "Avisos atualizados"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" avisos
+        env:
+          GH_TOKEN: ${{ github.token }}
