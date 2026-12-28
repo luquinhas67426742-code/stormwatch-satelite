@@ -143,7 +143,11 @@ def limpa(geo, terra):
     """Junta os pedaços, fecha frestas de até uns 10 km e recorta na costa."""
     ps = [shapely.make_valid(Polygon(p[0])) for p in geo]
     g = shapely.unary_union(ps).buffer(0.05).buffer(-0.05)
-    return shapely.make_valid(g.intersection(terra) if terra is not None else g)
+    if terra is None:
+        return shapely.make_valid(g)
+    r = shapely.make_valid(g.intersection(terra))
+    # aviso de mar: só sobraria uma tirinha na costa, então fica sem mancha
+    return r if r.area > 0.15 * g.area else Polygon()
 
 
 def coords(g):
