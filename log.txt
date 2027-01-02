@@ -1,0 +1,18 @@
+  parâmetros: 100u,100v,10u,10v,2d,2t,cp,fscov,hcc,lcc,lsm,mcc,msl,rowe,sdor,sf,skt,slor,sp,ssrd,strd,tcc,tcw,tp,z
+  parâmetros: 100u,100v,10fg,10u,10v,2d,2t,asn,cp,ewss,hcc,lcc,lsm,mcc,mn2t3,msl,mucape,mx2t3,nsss,ptype,ro,rsn,sd,sf,sithick,skt,sp,ssr,ssrd,str,strd,sve,svn,tcc,tciw,tclw,tcrw,tcw,tcwv,tp,tprate,ttr,zos
+  SMN: PP por hora
+smn: rodada 02/01 06z, 23 janelas, não tem ['cape', 'na', 'nb', 'nm', 'nuv', 'p', 'raj'], chuva média [0.08, 0.08, 0.17, 0.31, 0.27, 0.18], 48s
+icon: rodada 02/01 00z, 41 janelas, não tem nada faltando, chuva média [0.33, 0.34, 0.4, 0.56, 0.4, 0.3], 48s
+gfs: rodada 02/01 06z, 62 janelas, não tem nada faltando, chuva média [0.31, 0.32, 0.41, 0.46, 0.46, 0.35], 51s
+aifs: rodada 02/01 06z, 62 janelas, não tem ['cape', 'raj'], chuva média [0.42, 0.48, 0.48, 0.43, 0.43, 0.33], 59s
+cpt: rodada 02/01 00z, 31 janelas, não tem nada faltando, chuva média [0.27, 0.25, 0.36, 0.45, 0.3, 0.25], 63s
+ecmwf: rodada 02/01 00z, 62 janelas, não tem nada faltando, chuva média [0.37, 0.36, 0.62, 0.66, 0.35, 0.3], 161s
+janela 0: 6 modelos, chuva máx 88, T -5..33, UR méd 78, nuv méd 54, vento máx 70, raj máx 99, p 960..1028, CAPE máx 2652
+janela 8: 6 modelos, chuva máx 64, T -5..33, UR méd 80, nuv méd 57, vento máx 63, raj máx 92, p 974..1026, CAPE máx 2809
+janela 16: 6 modelos, chuva máx 119, T -5..31, UR méd 81, nuv méd 55, vento máx 59, raj máx 84, p 978..1026, CAPE máx 2756
+janela 24: 5 modelos, chuva máx 104, T -4..32, UR méd 80, nuv méd 58, vento máx 62, raj máx 88, p 988..1028, CAPE máx 2450
+janela 32: 4 modelos, chuva máx 142, T -5..32, UR méd 81, nuv méd 65, vento máx 48, raj máx 70, p 1001..1027, CAPE máx 2970
+janela 40: 4 modelos, chuva máx 96, T -3..33, UR méd 81, nuv méd 62, vento máx 58, raj máx 83, p 973..1027, CAPE máx 2162
+janela 48: 3 modelos, chuva máx 104, T -4..32, UR méd 79, nuv méd 58, vento máx 48, raj máx 75, p 978..1026, CAPE máx 2704
+janela 56: 3 modelos, chuva máx 207, T -5..33, UR méd 79, nuv méd 61, vento máx 48, raj máx 76, p 994..1024, CAPE máx 2652
+62 janelas até 2027-01-17T00:00Z folhas 6 tamanho 32813 KB
